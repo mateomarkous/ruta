@@ -1,0 +1,67 @@
+name: Compilar APK
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Desempaquetar actualización
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f update.txz.b64 ]; then
+            base64 -d update.txz.b64 | tar xJ
+            git rm -q update.txz.b64
+            git add -A
+            git commit -m "Aplicar actualización del código"
+            git push
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.2.1"
+      - name: Firma (siempre la misma clave; nunca crea una nueva)
+        env:
+          RUTA_KEYSTORE: ${{ secrets.RUTA_KEYSTORE }}
+        run: |
+          if [ -n "$RUTA_KEYSTORE" ]; then
+            printf '%s' "$RUTA_KEYSTORE" | base64 -d > release.jks
+            echo "Clave tomada del secreto RUTA_KEYSTORE"
+          elif [ -f release.jks.b64 ]; then
+            base64 -d release.jks.b64 > release.jks
+            echo "Clave tomada de release.jks.b64"
+          else
+            echo "::error::Falta la clave de firma (secreto RUTA_KEYSTORE). No se crea una clave nueva porque Android no dejaria actualizar Ruta."
+            exit 1
+          fi
+      - name: Compilar
+        env:
+          RUTA_KEY_PASS: ${{ secrets.RUTA_KEY_PASS }}
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+      - run: cp app/build/outputs/apk/release/app-release.apk Ruta.apk
+      - name: Verificar que la firma sea la de siempre
+        run: python3 -I .github/firma.py Ruta.apk 3bacbc951696bd4ff39f564bbecb3041971a3610031cbabdd750bc9948dc4987
+      # Ramas de prueba: solo compilan (el APK queda como archivo de la compilación, no se publica)
+      - if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ruta-prueba
+          path: Ruta.apk
+      - if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Ruta v${{ github.run_number }}
+          files: Ruta.apk
+          make_latest: true
