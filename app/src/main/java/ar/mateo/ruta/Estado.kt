@@ -18,6 +18,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 data class Tema(val titulo: String, val artista: String, val tapa: Bitmap?, val sonando: Boolean, val app: String)
 data class Llamada(val nombre: String, val entrante: Boolean)
 data class Favorito(val nombre: String, val numero: String)
+/** Mensaje de WhatsApp tomado de su notificación (no se guarda: solo vive mientras Ruta está abierta). */
+data class Mensaje(
+    val clave: String, val app: String, val quien: String, val texto: String, val hora: Long,
+    val responder: android.app.Notification.Action?, val leido: android.app.Notification.Action?
+)
 
 /** Estado compartido entre la pantalla, la barra flotante y el lector de notificaciones. */
 object Ruta {
@@ -28,6 +33,11 @@ object Ruta {
     /** La pantalla de Ruta está a la vista (entonces no hace falta la barra flotante). */
     val enApp = MutableStateFlow(false)
     @Volatile var control: MediaController? = null
+    val mensajes = MutableStateFlow<List<Mensaje>>(emptyList())
+    /** Último mensaje que entró (para el aviso de arriba). */
+    val nuevo = MutableStateFlow<Mensaje?>(null)
+    /** Pedido de abrir la ventana de mensajes (desde el aviso sobre Waze). */
+    val abrirMensajes = MutableStateFlow(false)
 
     const val WAZE = "com.waze"
     const val MAPS = "com.google.android.apps.maps"
@@ -124,8 +134,30 @@ object Ruta {
         runCatching { c.getSystemService(TelecomManager::class.java).endCall() }
     }
 
-    /** Termina el viaje: saca la barra flotante. */
-    fun terminar() { manejando.value = false }
+    /** Termina el viaje: saca la barra flotante y el lector de notificaciones se desconecta (no gasta batería). */
+    fun terminar() { manejando.value = false; mensajes.value = emptyList(); nuevo.value = null }
+
+    /** Responde un mensaje desde su notificación (como Android Auto). */
+    fun responder(c: Context, m: Mensaje, texto: String): Boolean {
+        val a = m.responder ?: return false
+        val ri = a.remoteInputs?.firstOrNull() ?: return false
+        return runCatching {
+            val i = Intent()
+            android.app.RemoteInput.addResultsToIntent(a.remoteInputs, i, android.os.Bundle().apply { putCharSequence(ri.resultKey, texto) })
+            a.actionIntent.send(c, 0, i)
+            quitar(m.clave)
+        }.isSuccess
+    }
+
+    fun marcarLeido(m: Mensaje) {
+        runCatching { m.leido?.actionIntent?.send() }
+        quitar(m.clave)
+    }
+
+    fun quitar(clave: String) {
+        mensajes.value = mensajes.value.filter { it.clave != clave }
+        if (nuevo.value?.clave == clave) nuevo.value = null
+    }
 
     fun escucha(c: Context) = ComponentName(c, Escucha::class.java)
 }

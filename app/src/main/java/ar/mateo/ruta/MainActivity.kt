@@ -70,6 +70,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         Ruta.enApp.value = true
         Ruta.manejando.value = true
+        // Vuelve a conectar el lector de música/llamadas/mensajes (al terminar el viaje se desconecta solo)
+        if (Ruta.tieneNotif(this)) runCatching { android.service.notification.NotificationListenerService.requestRebind(Ruta.escucha(this)) }
         refresco.intValue++ // vuelve a mirar los permisos al volver de Ajustes
     }
 
@@ -92,34 +94,199 @@ fun App(refresco: Int) {
     }
 }
 
-// ---------------- Inicio ----------------
+// ---------------- Inicio (se adapta al tamaño: pantalla completa, mitad o franja chica) ----------------
 @Composable
 fun Inicio(p: Paleta, refresco: Int, abrirAjustes: () -> Unit) {
     val c = LocalContext.current
     val faltan = remember(refresco) { !Ruta.tieneNotif(c) || !Ruta.tieneSuperponer(c) || !Ruta.tieneLlamadas(c) }
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Encabezado(p, abrirAjustes)
-        if (faltan) Tarjeta(p, Modifier.clickable { abrirAjustes() }) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Cuadradito(R.drawable.ic_gear, Color(0xFFF5A524))
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text("Faltan permisos", color = p.texto, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                    Text("Tocá acá para darlos (una sola vez)", color = p.suave, fontSize = 13.sp)
+    var verMensajes by remember { mutableStateOf(false) }
+    val pedido by Ruta.abrirMensajes.collectAsState()
+    LaunchedEffect(pedido) { if (pedido) { verMensajes = true; Ruta.abrirMensajes.value = false } }
+    val terminar = { Ruta.terminar(); (c as? ComponentActivity)?.finishAndRemoveTask(); Unit }
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val alto = maxHeight
+        when {
+            alto < 330.dp -> Compacto(p, { verMensajes = true }, terminar)
+            alto < 620.dp -> Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                BarraChica(p, abrirAjustes, { verMensajes = true }, terminar)
+                Musica(p, Modifier.weight(1f))
+                Llamadas(p)
+            }
+            else -> Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Encabezado(p, abrirAjustes) { verMensajes = true }
+                if (faltan) Tarjeta(p, Modifier.clickable { abrirAjustes() }) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Cuadradito(R.drawable.ic_gear, Color(0xFFF5A524))
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Faltan permisos", color = p.texto, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                            Text("Tocá acá para darlos (una sola vez)", color = p.suave, fontSize = 13.sp)
+                        }
+                    }
                 }
+                Mapa(p)
+                Musica(p, Modifier.weight(1f))
+                Llamadas(p)
+                Boton("Terminar viaje", p.boton, p.texto, Modifier.fillMaxWidth().height(54.dp)) { terminar() }
             }
         }
-        Mapa(p)
-        Musica(p, Modifier.weight(1f))
-        Llamadas(p)
-        Boton("Terminar viaje", p.boton, p.texto, Modifier.fillMaxWidth().height(54.dp)) {
-            Ruta.terminar(); (c as? ComponentActivity)?.finish()
+        AvisoMensaje(p) { verMensajes = true }
+        if (verMensajes) Mensajes(p) { verMensajes = false }
+    }
+}
+
+/** Franja chica (pantalla dividida con Waze grande): solo lo esencial, en dos filas. */
+@Composable
+fun Compacto(p: Paleta, abrirMensajes: () -> Unit, terminar: () -> Unit) {
+    val c = LocalContext.current
+    val t by Ruta.tema.collectAsState()
+    val favs = remember { Ruta.favoritos(c) }
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(46.dp).clip(RoundedCornerShape(12.dp)).background(p.boton), contentAlignment = Alignment.Center) {
+                val tapa = t?.tapa
+                if (tapa != null) Image(tapa.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                else Icon(painterResource(R.drawable.ic_music), null, tint = p.suave, modifier = Modifier.size(22.dp))
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(t?.titulo?.ifBlank { null } ?: "Nada sonando", color = p.texto, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(t?.artista.orEmpty(), color = p.suave, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Redondo(R.drawable.ic_prev, p.boton, p.texto, 46.dp) { Ruta.anterior() }
+            Spacer(Modifier.width(8.dp))
+            Redondo(if (t?.sonando == true) R.drawable.ic_pause else R.drawable.ic_play, p.acento, Color.White, 54.dp) { Ruta.playPausa(c) }
+            Spacer(Modifier.width(8.dp))
+            Redondo(R.drawable.ic_next, p.boton, p.texto, 46.dp) { Ruta.siguiente() }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            favs.take(3).forEach { f ->
+                Box(Modifier.size(44.dp).shadow(3.dp, CircleShape).clip(CircleShape).background(Verde).clickable { Ruta.llamar(c, f.numero) }, contentAlignment = Alignment.Center) {
+                    Text(iniciales(f.nombre), color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            Redondo(R.drawable.ic_dial, p.boton, p.texto, 44.dp) { Ruta.teclado(c) }
+            BotonMensajes(p, 44.dp, abrirMensajes)
+            Redondo(R.drawable.ic_flag, p.boton, p.texto, 44.dp) { terminar() }
+        }
+    }
+}
+
+/** Encabezado de la vista media: hora chica + mensajes + terminar + ajustes. */
+@Composable
+fun BarraChica(p: Paleta, abrirAjustes: () -> Unit, abrirMensajes: () -> Unit, terminar: () -> Unit) {
+    var ahora by remember { mutableStateOf(Date()) }
+    LaunchedEffect(Unit) { while (true) { ahora = Date(); delay(10_000) } }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(SimpleDateFormat("HH:mm", Locale("es", "AR")).format(ahora), color = p.texto, fontSize = 28.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        BotonMensajes(p, 44.dp, abrirMensajes)
+        Spacer(Modifier.width(8.dp))
+        Redondo(R.drawable.ic_flag, p.boton, p.texto, 44.dp) { terminar() }
+        Spacer(Modifier.width(8.dp))
+        Redondo(R.drawable.ic_gear, p.boton, p.suave, 44.dp) { abrirAjustes() }
+    }
+}
+
+@Composable
+fun BotonMensajes(p: Paleta, tam: Dp, abrir: () -> Unit) {
+    val lista by Ruta.mensajes.collectAsState()
+    Box {
+        Redondo(R.drawable.ic_chat, if (lista.isEmpty()) p.boton else Verde, if (lista.isEmpty()) p.texto else Color.White, tam) { abrir() }
+        if (lista.isNotEmpty()) Box(Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-4).dp).size(20.dp).clip(CircleShape).background(Rojo), contentAlignment = Alignment.Center) {
+            Text("${lista.size}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+/** Aviso arriba cuando entra un WhatsApp (dentro de Ruta). Se va solo a los 10 segundos. */
+@Composable
+fun AvisoMensaje(p: Paleta, abrir: () -> Unit) {
+    val m by Ruta.nuevo.collectAsState()
+    val actual = m ?: return
+    LaunchedEffect(actual) { delay(10_000); if (Ruta.nuevo.value == actual) Ruta.nuevo.value = null }
+    Box(Modifier.fillMaxWidth().padding(12.dp)) {
+        Row(Modifier.fillMaxWidth().shadow(12.dp, RoundedCornerShape(20.dp)).clip(RoundedCornerShape(20.dp)).background(p.tarjeta)
+            .clickable { Ruta.nuevo.value = null; abrir() }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Cuadradito(R.drawable.ic_chat, Verde)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(actual.quien, color = p.texto, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(actual.texto, color = p.suave, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.width(8.dp))
+            Redondo(R.drawable.ic_reply, Verde, Color.White, 46.dp) { Ruta.nuevo.value = null; abrir() }
+        }
+    }
+}
+
+val RespuestasRapidas = listOf("Estoy manejando, te escribo después 🚗", "Ya llego", "Ok 👍", "Te llamo en un rato")
+
+/** Mensajes de WhatsApp: ver, responder (rápidas o dictando), marcar leído. */
+@Composable
+fun Mensajes(p: Paleta, cerrar: () -> Unit) {
+    val c = LocalContext.current
+    val lista by Ruta.mensajes.collectAsState()
+    var abierto by remember { mutableStateOf<Mensaje?>(null) }
+    var dictado by remember { mutableStateOf("") }
+    var aviso by remember { mutableStateOf("") }
+    val dictar = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        dictado = r.data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
+    }
+    androidx.activity.compose.BackHandler { if (abierto != null) { abierto = null; dictado = "" } else cerrar() }
+    val enviar = { m: Mensaje, t: String ->
+        aviso = if (Ruta.responder(c, m, t)) "Enviado a ${m.quien}" else "No se pudo responder desde acá"
+        abierto = null; dictado = ""
+    }
+
+    Box(Modifier.fillMaxSize().background(p.fondo)) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Mensajes", color = p.texto, fontSize = 28.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Redondo(R.drawable.ic_close, p.tarjeta, p.suave, 46.dp) { cerrar() }
+            }
+            if (aviso.isNotBlank()) Text(aviso, color = Verde, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            if (lista.isEmpty()) Tarjeta(p, Modifier.fillMaxWidth()) {
+                Text("No hay mensajes nuevos de WhatsApp mientras manejás.", color = p.suave, fontSize = 15.sp)
+            }
+            lista.forEach { m ->
+                Tarjeta(p, Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(m.quien, color = p.texto, fontSize = 17.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(SimpleDateFormat("HH:mm", Locale("es", "AR")).format(Date(m.hora)), color = p.suave, fontSize = 13.sp)
+                        }
+                        Text(m.texto, color = p.texto, fontSize = 16.sp, lineHeight = 21.sp)
+                        if (abierto == m) {
+                            if (dictado.isNotBlank()) {
+                                Text("«$dictado»", color = p.acento, fontSize = 16.sp)
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Boton("Otra vez", p.boton, p.texto, Modifier.weight(1f).height(50.dp)) { dictado = "" }
+                                    Boton("Enviar", Verde, Color.White, Modifier.weight(1f).height(50.dp)) { enviar(m, dictado) }
+                                }
+                            } else {
+                                RespuestasRapidas.forEach { r -> Opcion(p, r) { enviar(m, r) } }
+                                Boton("Dictar respuesta", p.acento, Color.White, Modifier.fillMaxWidth().height(52.dp)) {
+                                    runCatching {
+                                        dictar.launch(Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                                            .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                            .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "es-AR"))
+                                    }
+                                }
+                            }
+                        } else Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (m.responder != null) Boton("Responder", Verde, Color.White, Modifier.weight(1f).height(50.dp)) { abierto = m; dictado = "" }
+                            Boton("Leído", p.boton, p.texto, Modifier.weight(1f).height(50.dp)) { Ruta.marcarLeido(m) }
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-fun Encabezado(p: Paleta, abrirAjustes: () -> Unit) {
+fun Encabezado(p: Paleta, abrirAjustes: () -> Unit, abrirMensajes: () -> Unit) {
     var ahora by remember { mutableStateOf(Date()) }
     LaunchedEffect(Unit) { while (true) { ahora = Date(); delay(10_000) } }
     val hora = SimpleDateFormat("HH:mm", Locale("es", "AR")).format(ahora)
@@ -129,6 +296,8 @@ fun Encabezado(p: Paleta, abrirAjustes: () -> Unit) {
             Text(hora, color = p.texto, fontSize = 44.sp, fontWeight = FontWeight.Bold, lineHeight = 46.sp)
             Text(fecha, color = p.suave, fontSize = 14.sp)
         }
+        BotonMensajes(p, 48.dp, abrirMensajes)
+        Spacer(Modifier.width(10.dp))
         Box(Modifier.size(48.dp).shadow(4.dp, CircleShape).clip(CircleShape).background(p.tarjeta).clickable { abrirAjustes() },
             contentAlignment = Alignment.Center) {
             Icon(painterResource(R.drawable.ic_gear), "Ajustes", tint = p.suave, modifier = Modifier.size(24.dp))

@@ -63,6 +63,12 @@ class Escucha : NotificationListenerService() {
                 .collect { (m, a, l) -> pintar(m, a, l) }
         }
         s.launch { Ruta.tema.collect { actualizarBarra() } }
+        // Sin viaje en curso: se desconecta solo, así no gasta batería. Ruta lo vuelve a conectar al abrirse.
+        s.launch {
+            Ruta.manejando.collect { m ->
+                if (!m) { kotlinx.coroutines.delay(3_000); if (!Ruta.manejando.value) runCatching { requestUnbind() } }
+            }
+        }
     }
 
     override fun onListenerDisconnected() {
@@ -102,8 +108,62 @@ class Escucha : NotificationListenerService() {
     }
 
     // ---------------- Llamadas ----------------
-    override fun onNotificationPosted(sbn: StatusBarNotification) { if (esLlamada(sbn)) revisarLlamada() }
-    override fun onNotificationRemoved(sbn: StatusBarNotification) { if (esLlamada(sbn)) revisarLlamada() }
+    override fun onNotificationPosted(sbn: StatusBarNotification) {
+        if (esLlamada(sbn)) revisarLlamada()
+        if (esMensaje(sbn)) tomarMensaje(sbn)
+    }
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        if (esLlamada(sbn)) revisarLlamada()
+        if (esMensaje(sbn)) Ruta.quitar(sbn.key) // lo leíste en el celu: se saca de Ruta
+    }
+
+    // ---------------- WhatsApp ----------------
+    private fun esMensaje(s: StatusBarNotification) =
+        (s.packageName == "com.whatsapp" || s.packageName == "com.whatsapp.w4b") &&
+            (s.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0
+
+    private fun tomarMensaje(s: StatusBarNotification) {
+        if (!Ruta.manejando.value) return
+        val n = s.notification; val ex = n.extras
+        val quien = (ex.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE) ?: ex.getCharSequence(Notification.EXTRA_TITLE) ?: return).toString()
+        val texto = (ex.getCharSequence(Notification.EXTRA_TEXT) ?: return).toString()
+        val acciones = n.actions.orEmpty()
+        val responder = acciones.firstOrNull { !it.remoteInputs.isNullOrEmpty() }
+        val leido = acciones.firstOrNull { it.remoteInputs.isNullOrEmpty() && (it.title?.toString()?.lowercase()?.let { t -> "le" in t || "read" in t } == true) }
+        val m = Mensaje(s.key, s.packageName, quien, texto, s.postTime, responder, leido)
+        val previo = Ruta.mensajes.value.firstOrNull { it.clave == m.clave }
+        if (previo?.texto == m.texto) return
+        Ruta.mensajes.value = (listOf(m) + Ruta.mensajes.value.filter { it.clave != m.clave }).take(15)
+        Ruta.nuevo.value = m
+        if (barra != null) ponerAviso(m)
+    }
+
+    private var aviso: View? = null
+    private val sacarAvisoLuego = Runnable { sacarAviso() }
+    private fun sacarAviso() { aviso?.let { runCatching { wm.removeView(it) } }; aviso = null }
+
+    private fun ponerAviso(m: Mensaje) {
+        sacarAviso(); main.removeCallbacks(sacarAvisoLuego)
+        val caja = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            background = fondo(0xF5141720.toInt(), 22)
+            setPadding(dp(16), dp(12), dp(10), dp(12)); elevation = dp(12).toFloat()
+        }
+        val textos = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textos.addView(TextView(this).apply { text = m.quien; setTextColor(0xFFFFFFFF.toInt()); textSize = 16f; maxLines = 1; typeface = android.graphics.Typeface.DEFAULT_BOLD })
+        textos.addView(TextView(this).apply { text = m.texto; setTextColor(0xFFB8C0D0.toInt()); textSize = 14f; maxLines = 2 })
+        caja.addView(textos)
+        caja.addView(boton(R.drawable.ic_reply, 0xFF30A46C.toInt(), 48) {
+            sacarAviso(); Ruta.abrirMensajes.value = true; Ruta.volver(this)
+        })
+        caja.addView(boton(R.drawable.ic_close, 0xFF2A2F3B.toInt(), 40) { sacarAviso() })
+        val ancho = resources.displayMetrics.widthPixels - dp(24)
+        runCatching { wm.addView(caja, lp(ancho, dp(40))) }.onSuccess { aviso = caja }
+        main.postDelayed(sacarAvisoLuego, 12_000)
+    }
 
     private fun esLlamada(s: StatusBarNotification) = s.notification.category == Notification.CATEGORY_CALL
 
@@ -128,7 +188,7 @@ class Escucha : NotificationListenerService() {
         actualizarBarra()
     }
 
-    private fun sacar() { sacarTarjeta(); barra?.let { runCatching { wm.removeView(it) } }; barra = null }
+    private fun sacar() { sacarTarjeta(); sacarAviso(); barra?.let { runCatching { wm.removeView(it) } }; barra = null }
     private fun sacarTarjeta() { tarjeta?.let { runCatching { wm.removeView(it) } }; tarjeta = null }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
