@@ -13,6 +13,9 @@
         <package android:name="com.google.android.apps.maps" />
         <package android:name="com.spotify.music" />
         <package android:name="com.google.android.apps.youtube.music" />
+        <package android:name="deezer.android.app" />
+        <package android:name="com.amazon.mp3" />
+        <package android:name="com.apple.android.music" />
         <intent>
             <action android:name="android.intent.action.DIAL" />
         </intent>
@@ -47,6 +50,18 @@
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
+        </service>
+
+        <!-- Mueve la línea de la pantalla dividida para dejar Waze al 75% (solo con viaje en curso) -->
+        <service
+            android:name=".Divisor"
+            android:exported="false"
+            android:label="Ruta: Waze al 75%"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/divisor" />
         </service>
 
         <!-- Abre Ruta sola al conectar el Bluetooth del auto -->

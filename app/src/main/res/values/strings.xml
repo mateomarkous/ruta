@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="divisor_desc">Ruta usa esto solo para mover la línea de la pantalla dividida y dejar Waze al tamaño que elegiste (por ejemplo 75%). No lee lo que escribís ni guarda nada.</string>
+</resources>

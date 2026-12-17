@@ -15,7 +15,10 @@ import android.telecom.TelecomManager
 import androidx.core.app.NotificationManagerCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 
-data class Tema(val titulo: String, val artista: String, val tapa: Bitmap?, val sonando: Boolean, val app: String)
+/** Canción que suena. pos/dur en ms; «cuando» = momento (elapsedRealtime) en que se midió pos. */
+data class Tema(val titulo: String, val artista: String, val tapa: Bitmap?, val sonando: Boolean, val app: String,
+                val pos: Long = 0, val dur: Long = 0, val cuando: Long = 0)
+data class Destino(val nombre: String, val direccion: String)
 data class Llamada(val nombre: String, val entrante: Boolean)
 data class Favorito(val nombre: String, val numero: String)
 /** Mensaje de WhatsApp tomado de su notificación (no se guarda: solo vive mientras Ruta está abierta). */
@@ -39,6 +42,31 @@ object Ruta {
     /** Pedido de abrir la ventana de mensajes (desde el aviso sobre Waze). */
     val abrirMensajes = MutableStateFlow(false)
 
+    /** Hora de llegada / tiempo que muestra Waze o Maps en su notificación (null si no está navegando). */
+    val llegada = MutableStateFlow<String?>(null)
+    /** Ruta está en pantalla dividida. */
+    val enDividida = MutableStateFlow(false)
+    /** Pedido al servicio Divisor de acomodar la línea (se cambia el número para pedir). */
+    val ajustar = MutableStateFlow(0L)
+    /** Mensaje al que hay que responder dictando apenas se abra la ventana de mensajes. */
+    val responderA = MutableStateFlow<String?>(null)
+    /** Para no volver a abrir Waze solo cuando Ruta vuelve de algo propio (permisos, dictado, contactos). */
+    @Volatile var saltearAuto = false
+    @Volatile var ultimoAuto = 0L
+    /** Mientras se ven Ajustes o Mensajes, Ruta no reabre Waze sola. */
+    @Volatile var pausaAuto = false
+    /** Ya se abrió el mapa en este viaje (para no reabrirlo cuando no se usa pantalla dividida). */
+    @Volatile var mapaAbierto = false
+
+    val APPS_MUSICA = listOf(
+        "com.spotify.music" to "Spotify",
+        "com.google.android.apps.youtube.music" to "YT Music",
+        "deezer.android.app" to "Deezer",
+        "com.amazon.mp3" to "Amazon",
+        "com.apple.android.music" to "Apple Music",
+    )
+    fun nombreApp(p: String) = APPS_MUSICA.firstOrNull { it.first == p }?.second ?: ""
+
     const val WAZE = "com.waze"
     const val MAPS = "com.google.android.apps.maps"
 
@@ -47,8 +75,22 @@ object Ruta {
     // ---------- Ajustes ----------
     fun mapa(c: Context) = prefs(c).getString("mapa", WAZE)!!
     fun setMapa(c: Context, p: String) = prefs(c).edit().putString("mapa", p).apply()
-    fun dividida(c: Context) = prefs(c).getBoolean("dividida", false)
-    fun setDividida(c: Context, v: Boolean) = prefs(c).edit().putBoolean("dividida", v).apply()
+    fun dividida(c: Context) = prefs(c).getBoolean("dividida2", true)
+    fun setDividida(c: Context, v: Boolean) = prefs(c).edit().putBoolean("dividida2", v).apply()
+    fun auto75(c: Context) = prefs(c).getBoolean("auto75", true)
+    fun setAuto75(c: Context, v: Boolean) = prefs(c).edit().putBoolean("auto75", v).apply()
+    fun porcentaje(c: Context) = prefs(c).getInt("porc", 75)
+    fun setPorcentaje(c: Context, v: Int) = prefs(c).edit().putInt("porc", v).apply()
+    fun wazeSolo(c: Context) = prefs(c).getBoolean("wazeSolo", true)
+    fun setWazeSolo(c: Context, v: Boolean) = prefs(c).edit().putBoolean("wazeSolo", v).apply()
+    fun leerVoz(c: Context) = prefs(c).getBoolean("voz", true)
+    fun setLeerVoz(c: Context, v: Boolean) = prefs(c).edit().putBoolean("voz", v).apply()
+
+    fun destinos(c: Context): List<Destino> =
+        (prefs(c).getString("destinos", "") ?: "").split("\n").filter { it.contains("|") }
+            .map { val (n, d) = it.split("|", limit = 2); Destino(n, d) }
+    fun setDestinos(c: Context, l: List<Destino>) =
+        prefs(c).edit().putString("destinos", l.joinToString("\n") { "${it.nombre.replace("|", " ").replace("\n", " ")}|${it.direccion.replace("\n", " ")}" }).apply()
     fun btAuto(c: Context) = prefs(c).getString("bt", "") ?: ""
     fun btNombre(c: Context) = prefs(c).getString("btn", "") ?: ""
     fun setBt(c: Context, mac: String, nombre: String) = prefs(c).edit().putString("bt", mac).putString("btn", nombre).apply()
@@ -71,16 +113,38 @@ object Ruta {
     fun tienePerm(c: Context, p: String) = c.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
     fun tieneLlamadas(c: Context) = tienePerm(c, Manifest.permission.CALL_PHONE) && tienePerm(c, Manifest.permission.ANSWER_PHONE_CALLS)
 
+    /** Accesibilidad de Ruta prendida (para dejar Waze al 75% solo). */
+    fun tieneAccesibilidad(c: Context): Boolean {
+        val s = Settings.Secure.getString(c.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+        return s.split(":").any { it.startsWith(c.packageName + "/") && it.endsWith("Divisor") }
+    }
+
     fun instalada(c: Context, p: String) = c.packageManager.getLaunchIntentForPackage(p) != null
 
     // ---------- Acciones ----------
-    /** Abre Waze (o Maps). Con pantalla dividida, lo abre al lado de Ruta. */
+    /** Abre Waze (o Maps). Con pantalla dividida, lo abre al lado de Ruta (Waze arriba, Ruta abajo). */
     fun abrirMapa(c: Context, paquete: String = mapa(c)) {
         val i = c.packageManager.getLaunchIntentForPackage(paquete) ?: return abrirTienda(c, paquete)
+        lanzarMapa(c, i)
+    }
+
+    /** Navega directo a un destino rápido (Casa, Trabajo...). */
+    fun navegar(c: Context, d: Destino) {
+        val p = mapa(c)
+        if (!instalada(c, p)) return abrirTienda(c, p)
+        val q = Uri.encode(d.direccion)
+        val u = if (p == WAZE) "https://waze.com/ul?q=$q&navigate=yes" else "google.navigation:q=$q"
+        lanzarMapa(c, Intent(Intent.ACTION_VIEW, Uri.parse(u)).setPackage(p))
+    }
+
+    private fun lanzarMapa(c: Context, i: Intent) {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (dividida(c)) i.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        // Si ya estamos en pantalla dividida, Waze ya está al lado: solo se lo trae. Si no, se arma la pantalla dividida.
+        if (dividida(c) && !enDividida.value) i.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
         manejando.value = true
-        c.startActivity(i)
+        mapaAbierto = true
+        runCatching { c.startActivity(i) }
+        if (dividida(c)) ajustar.value = android.os.SystemClock.elapsedRealtime()
     }
 
     fun abrirApp(c: Context, paquete: String) {
@@ -100,11 +164,26 @@ object Ruta {
 
     fun playPausa(c: Context) {
         val m = control
-        if (m == null) { abrirMusica(c); return }
+        if (m == null) { val u = ultimaMusica(c); if (u.isNotBlank() && instalada(c, u)) reproducirEn(c, u) else abrirMusica(c); return }
         if (m.playbackState?.state == PlaybackState.STATE_PLAYING) m.transportControls.pause() else m.transportControls.play()
     }
     fun siguiente() { control?.transportControls?.skipToNext() }
     fun anterior() { control?.transportControls?.skipToPrevious() }
+
+    /** Hace sonar una app de música sin abrirla (como el botón play del auto). Si no arranca, la abre. */
+    fun reproducirEn(c: Context, p: String) {
+        if (!instalada(c, p)) return abrirTienda(c, p)
+        control?.takeIf { it.packageName != p && it.playbackState?.state == PlaybackState.STATE_PLAYING }?.transportControls?.pause()
+        setUltimaMusica(c, p)
+        for (a in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) runCatching {
+            c.sendBroadcast(Intent(Intent.ACTION_MEDIA_BUTTON).setPackage(p)
+                .putExtra(Intent.EXTRA_KEY_EVENT, android.view.KeyEvent(a, android.view.KeyEvent.KEYCODE_MEDIA_PLAY)))
+        }
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            val t = tema.value
+            if (t == null || t.app != p || !t.sonando) abrirApp(c, p)
+        }, 2500)
+    }
 
     /** Si no suena nada: abre la última app de música usada (o Spotify / YouTube Music). */
     fun abrirMusica(c: Context) {
@@ -135,7 +214,7 @@ object Ruta {
     }
 
     /** Termina el viaje: saca la barra flotante y el lector de notificaciones se desconecta (no gasta batería). */
-    fun terminar() { manejando.value = false; mensajes.value = emptyList(); nuevo.value = null }
+    fun terminar() { manejando.value = false; mensajes.value = emptyList(); nuevo.value = null; mapaAbierto = false; llegada.value = null }
 
     /** Responde un mensaje desde su notificación (como Android Auto). */
     fun responder(c: Context, m: Mensaje, texto: String): Boolean {

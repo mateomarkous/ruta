@@ -57,6 +57,7 @@ class Escucha : NotificationListenerService() {
         runCatching { msm?.addOnActiveSessionsChangedListener(cbSesiones, Ruta.escucha(this), main) }
         elegirSesion()
         revisarLlamada()
+        runCatching { activeNotifications }.getOrNull().orEmpty().filter { esNavegacion(it) }.forEach { tomarLlegada(it) }
         val s = CoroutineScope(SupervisorJob() + Dispatchers.Main); scope = s
         s.launch {
             combine(Ruta.manejando, Ruta.enApp, Ruta.llamada) { m, a, l -> Triple(m, a, l) }
@@ -74,6 +75,8 @@ class Escucha : NotificationListenerService() {
     override fun onListenerDisconnected() {
         runCatching { msm?.removeOnActiveSessionsChangedListener(cbSesiones) }
         actual?.unregisterCallback(cbMedia); actual = null; Ruta.control = null
+        tts?.shutdown(); tts = null; ttsListo = false
+        Ruta.llegada.value = null
         scope?.cancel(); scope = null
         sacar()
     }
@@ -103,7 +106,10 @@ class Escucha : NotificationListenerService() {
             artista = (md?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: md?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)).orEmpty(),
             tapa = tapa?.let { if (it.width > 400) Bitmap.createScaledBitmap(it, 400, 400 * it.height / it.width, true) else it },
             sonando = sonando,
-            app = m.packageName
+            app = m.packageName,
+            pos = m.playbackState?.position ?: 0,
+            dur = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0,
+            cuando = m.playbackState?.lastPositionUpdateTime ?: android.os.SystemClock.elapsedRealtime()
         )
     }
 
@@ -111,10 +117,76 @@ class Escucha : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (esLlamada(sbn)) revisarLlamada()
         if (esMensaje(sbn)) tomarMensaje(sbn)
+        if (esNavegacion(sbn)) tomarLlegada(sbn)
     }
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
         if (esLlamada(sbn)) revisarLlamada()
         if (esMensaje(sbn)) Ruta.quitar(sbn.key) // lo leíste en el celu: se saca de Ruta
+        if (esNavegacion(sbn)) Ruta.llegada.value = null
+    }
+
+    // ---------------- Hora de llegada (de la notificación de Waze o Maps) ----------------
+    private fun esNavegacion(s: StatusBarNotification) =
+        (s.packageName == Ruta.WAZE || s.packageName == Ruta.MAPS) && s.isOngoing
+
+    private fun tomarLlegada(s: StatusBarNotification) {
+        val ex = s.notification.extras
+        val todo = listOf(Notification.EXTRA_TITLE, Notification.EXTRA_TEXT, Notification.EXTRA_SUB_TEXT, Notification.EXTRA_BIG_TEXT)
+            .mapNotNull { ex.getCharSequence(it)?.toString() }.joinToString("  ")
+        val hora = Regex("""\b([01]?\d|2[0-3]):[0-5]\d\b""").find(todo)?.value
+        val faltan = Regex("""\b\d+\s?(h|hs|min)\b""", RegexOption.IGNORE_CASE).find(todo)?.value
+        Ruta.llegada.value = when {
+            hora != null && faltan != null -> "Llegás $hora · $faltan"
+            hora != null -> "Llegás $hora"
+            faltan != null -> "Faltan $faltan"
+            else -> null
+        }
+    }
+
+    // ---------------- Leer en voz alta ----------------
+    private var tts: android.speech.tts.TextToSpeech? = null
+    private var ttsListo = false
+    private var pendiente: String? = null
+    private var foco: android.media.AudioFocusRequest? = null
+
+    private fun hablar(texto: String) {
+        if (Ruta.llamada.value != null) return // en una llamada no se lee
+        val t = tts
+        if (t == null) {
+            pendiente = texto
+            tts = android.speech.tts.TextToSpeech(this) { st ->
+                if (st == android.speech.tts.TextToSpeech.SUCCESS) {
+                    val ok = tts?.setLanguage(java.util.Locale("es", "AR")) ?: -2
+                    if (ok < 0) tts?.setLanguage(java.util.Locale("es"))
+                    tts?.setAudioAttributes(android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                    tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                        override fun onStart(id: String?) {}
+                        override fun onDone(id: String?) = soltarFoco()
+                        @Deprecated("") override fun onError(id: String?) = soltarFoco()
+                    })
+                    ttsListo = true
+                    pendiente?.let { decir(it) }; pendiente = null
+                }
+            }
+        } else if (ttsListo) decir(texto) else pendiente = texto
+    }
+
+    private fun decir(texto: String) {
+        val am = getSystemService(android.media.AudioManager::class.java)
+        val f = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build()).build()
+        runCatching { am.requestAudioFocus(f) }; foco = f
+        tts?.speak(texto, android.speech.tts.TextToSpeech.QUEUE_ADD, null, "m" + System.currentTimeMillis())
+    }
+
+    private fun soltarFoco() {
+        if (tts?.isSpeaking == true) return
+        foco?.let { f -> runCatching { getSystemService(android.media.AudioManager::class.java).abandonAudioFocusRequest(f) } }
+        foco = null
     }
 
     // ---------------- WhatsApp ----------------
@@ -136,6 +208,7 @@ class Escucha : NotificationListenerService() {
         Ruta.mensajes.value = (listOf(m) + Ruta.mensajes.value.filter { it.clave != m.clave }).take(15)
         Ruta.nuevo.value = m
         if (barra != null) ponerAviso(m)
+        if (Ruta.leerVoz(this)) hablar("Mensaje de ${m.quien}. ${m.texto.take(300)}")
     }
 
     private var aviso: View? = null
@@ -157,7 +230,7 @@ class Escucha : NotificationListenerService() {
         textos.addView(TextView(this).apply { text = m.texto; setTextColor(0xFFB8C0D0.toInt()); textSize = 14f; maxLines = 2 })
         caja.addView(textos)
         caja.addView(boton(R.drawable.ic_reply, 0xFF30A46C.toInt(), 48) {
-            sacarAviso(); Ruta.abrirMensajes.value = true; Ruta.volver(this)
+            sacarAviso(); Ruta.responderA.value = m.clave; Ruta.abrirMensajes.value = true; Ruta.volver(this)
         })
         caja.addView(boton(R.drawable.ic_close, 0xFF2A2F3B.toInt(), 40) { sacarAviso() })
         val ancho = resources.displayMetrics.widthPixels - dp(24)
