@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="terminar"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/atajo_terminar"
+        android:shortcutLongLabel="@string/atajo_terminar_largo">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="ar.mateo.ruta"
+            android:targetClass="ar.mateo.ruta.Terminar" />
+    </shortcut>
+</shortcuts>

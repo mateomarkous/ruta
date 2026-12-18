@@ -39,6 +39,21 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/atajos" />
+        </activity>
+
+        <!-- «Terminar viaje» para Modos y rutinas: cierra Ruta del todo sin mostrar nada -->
+        <activity
+            android:name=".Terminar"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="ar.mateo.ruta.TERMINAR" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
         <!-- Lee la música que suena y las llamadas entrantes (no guarda nada) -->

@@ -31,13 +31,17 @@ class Divisor : AccessibilityService() {
     private var ultimoPedido = 0L
 
     override fun onServiceConnected() {
+        // No necesita escuchar nada de lo que pasa en pantalla: así no despierta la app ni gasta batería.
+        runCatching { serviceInfo = serviceInfo.apply { eventTypes = 0 } }
         val s = CoroutineScope(SupervisorJob() + Dispatchers.Main); scope = s
         s.launch {
             Ruta.ajustar.collect { t ->
                 if (t > 0 && t != ultimoPedido) {
                     ultimoPedido = t
+                    val ahora = android.os.SystemClock.elapsedRealtime()
+                    if (ahora - ultimaVez < 20_000) return@collect // ya se acomodó hace poco: no insistir
                     main.removeCallbacksAndMessages(null)
-                    main.postDelayed({ intentar(0) }, 900) // espera a que termine la animación de la pantalla dividida
+                    main.postDelayed({ empezar(0) }, 1_200) // espera a que termine la animación de la pantalla dividida
                 }
             }
         }
@@ -47,68 +51,79 @@ class Divisor : AccessibilityService() {
     override fun onInterrupt() {}
     override fun onDestroy() { scope?.cancel(); scope = null; main.removeCallbacksAndMessages(null); super.onDestroy() }
 
+    private var ultimaVez = 0L
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private class Medida(val linea: Int, val rutaAbajo: Boolean, val arriba: Int, val abajo: Int) {
+        val alto get() = abajo - arriba
+    }
+
+    /** Dónde está la línea, de qué lado está Ruta y el alto útil de las dos apps. Null si no hay pantalla dividida. */
+    private fun medir(): Medida? {
+        val ws = runCatching { windows }.getOrNull().orEmpty()
+        val apps = ws.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        val ruta = apps.firstOrNull { w -> runCatching { w.root?.packageName?.toString() == packageName }.getOrDefault(false) } ?: return null
+        val otra = apps.firstOrNull { it != ruta } ?: return null
+        val r = Rect(); ruta.getBoundsInScreen(r)
+        val o = Rect(); otra.getBoundsInScreen(o)
+        if (r.height() <= 0 || o.height() <= 0) return null
+        val rutaAbajo = r.top > o.top
+        // si alguna ocupa casi todo el alto, no es pantalla dividida vertical
+        val arriba = minOf(r.top, o.top); val abajo = maxOf(r.bottom, o.bottom)
+        if (r.height() > (abajo - arriba) * 0.9 || o.height() > (abajo - arriba) * 0.9) return null
+        val divisor = ws.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER }
+        val linea = if (divisor != null) Rect().also { divisor.getBoundsInScreen(it) }.centerY()
+            else if (rutaAbajo) (o.bottom + r.top) / 2 else (r.bottom + o.top) / 2
+        return Medida(linea, rutaAbajo, arriba, abajo)
+    }
+
+    private fun objetivo(m: Medida): Int {
+        val p = Ruta.porcentaje(this).coerceIn(55, 85)
+        // El mapa ocupa p% del alto útil, esté arriba o abajo
+        return if (m.rutaAbajo) m.arriba + m.alto * p / 100 else m.arriba + m.alto * (100 - p) / 100
+    }
+
+    /**
+     * Como mucho dos intentos y nunca pelea con Mateo:
+     * si después del primer arrastre la línea se movió (aunque no quede exacta), se deja así.
+     * Solo reintenta si el gesto no movió nada.
+     */
+    private fun empezar(n: Int) {
+        if (!Ruta.manejando.value || !Ruta.auto75(this)) return
+        val m = medir() ?: run { if (n < 3) main.postDelayed({ empezar(n + 1) }, 700); return }
+        ultimaVez = android.os.SystemClock.elapsedRealtime()
+        intentar(m, 0)
+    }
+
+    private fun intentar(m: Medida, intento: Int) {
+        val destino = objetivo(m)
+        if (abs(m.linea - destino) < m.alto * 0.04) return // ya está bien
+        arrastrar(m.linea, destino, quieto = if (intento == 0) 120L else 450L) {
+            main.postDelayed({
+                val d = medir() ?: return@postDelayed
+                val seMovio = abs(d.linea - m.linea) > m.alto * 0.02
+                if (!seMovio && intento == 0) intentar(d, 1) // el gesto no agarró: un solo reintento
+            }, 1_000)
+        }
+    }
+
+    /** Apoya el dedo sobre la línea un instante y la lleva suave hasta su lugar. */
+    private fun arrastrar(y0: Int, y1: Int, quieto: Long, listo: () -> Unit) {
+        val x = pantalla().width() / 2f
+        val a = GestureDescription.StrokeDescription(Path().apply { moveTo(x, y0.toFloat()); lineTo(x, y0 + 1f) }, 0, quieto, true)
+        val b = a.continueStroke(Path().apply { moveTo(x, y0 + 1f); lineTo(x, y1.toFloat()) }, 0, 750, false)
+        dispatchGesture(GestureDescription.Builder().addStroke(a).build(), object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(d: GestureDescription?) {
+                dispatchGesture(GestureDescription.Builder().addStroke(b).build(), fin(listo), main)
+            }
+            override fun onCancelled(d: GestureDescription?) = listo()
+        }, main)
+    }
 
     private fun pantalla(): Rect {
         val wm = getSystemService(WindowManager::class.java)
         return if (Build.VERSION.SDK_INT >= 30) Rect(wm.currentWindowMetrics.bounds)
         else DisplayMetrics().also { @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(it) }.let { Rect(0, 0, it.widthPixels, it.heightPixels) }
-    }
-
-    /** Dónde está hoy la línea (en píxeles desde arriba) y si Ruta está abajo. Null si no hay pantalla dividida. */
-    private fun medir(): Pair<Int, Boolean>? {
-        val ws = runCatching { windows }.getOrNull().orEmpty()
-        val alto = pantalla().height()
-        val r = Rect()
-        val ruta = ws.firstOrNull { w ->
-            w.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                runCatching { w.root?.packageName?.toString() == packageName }.getOrDefault(false)
-        } ?: return null
-        ruta.getBoundsInScreen(r)
-        val abajo = r.top > alto * 0.15
-        val arriba = r.bottom < alto * 0.85
-        if (!abajo && !arriba) return null // Ruta ocupa toda la pantalla: no hay pantalla dividida
-        val linea = ws.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER }
-        if (linea != null) { val d = Rect(); linea.getBoundsInScreen(d); return d.centerY() to abajo }
-        return (if (abajo) r.top - dp(6) else r.bottom + dp(6)) to abajo
-    }
-
-    private fun objetivo(rutaAbajo: Boolean): Int {
-        val alto = pantalla().height()
-        val p = Ruta.porcentaje(this).coerceIn(55, 85)
-        // Ruta abajo: Waze arriba ocupa p%. Ruta arriba: Waze abajo ocupa p%.
-        return if (rutaAbajo) alto * p / 100 else alto * (100 - p) / 100
-    }
-
-    private fun intentar(n: Int) {
-        if (!Ruta.manejando.value || !Ruta.auto75(this)) return
-        val m = medir()
-        if (m == null) { if (n < 4) main.postDelayed({ intentar(n + 1) }, 700); return } // la pantalla dividida todavía se está armando
-        val (y0, abajo) = m
-        val y1 = objetivo(abajo)
-        if (abs(y0 - y1) < pantalla().height() * 0.025) return // ya está en su lugar
-        arrastrar(y0, y1, mantener = n >= 2) { main.postDelayed({ if (n < 4) intentar(n + 1) }, 900) }
-    }
-
-    /** Arrastra la línea de y0 a y1 por el medio de la pantalla. Con «mantener», primero la deja apretada un instante. */
-    private fun arrastrar(y0: Int, y1: Int, mantener: Boolean, listo: () -> Unit) {
-        val x = pantalla().width() / 2f
-        val g = if (mantener && Build.VERSION.SDK_INT >= 26) {
-            val quieto = GestureDescription.StrokeDescription(Path().apply { moveTo(x, y0.toFloat()); lineTo(x, y0 + 1f) }, 0, 300, true)
-            val mover = quieto.continueStroke(Path().apply { moveTo(x, y0 + 1f); lineTo(x, y1.toFloat()) }, 0, 600, false)
-            listOf(quieto, mover)
-        } else listOf(GestureDescription.StrokeDescription(Path().apply { moveTo(x, y0.toFloat()); lineTo(x, y1.toFloat()) }, 0, 650))
-        // Los trazos encadenados van uno después del otro
-        if (g.size == 1) {
-            dispatchGesture(GestureDescription.Builder().addStroke(g[0]).build(), fin(listo), main)
-        } else {
-            dispatchGesture(GestureDescription.Builder().addStroke(g[0]).build(), object : AccessibilityService.GestureResultCallback() {
-                override fun onCompleted(d: GestureDescription?) {
-                    dispatchGesture(GestureDescription.Builder().addStroke(g[1]).build(), fin(listo), main)
-                }
-                override fun onCancelled(d: GestureDescription?) = listo()
-            }, main)
-        }
     }
 
     private fun fin(listo: () -> Unit) = object : AccessibilityService.GestureResultCallback() {
