@@ -202,7 +202,7 @@ class Escucha : NotificationListenerService() {
         val acciones = n.actions.orEmpty()
         val responder = acciones.firstOrNull { !it.remoteInputs.isNullOrEmpty() }
         val leido = acciones.firstOrNull { it.remoteInputs.isNullOrEmpty() && (it.title?.toString()?.lowercase()?.let { t -> "le" in t || "read" in t } == true) }
-        val m = Mensaje(s.key, s.packageName, quien, texto, s.postTime, responder, leido)
+        val m = Mensaje(s.key, s.packageName, quien, texto, s.postTime, responder, leido, n.contentIntent)
         val previo = Ruta.mensajes.value.firstOrNull { it.clave == m.clave }
         if (previo?.texto == m.texto) return
         Ruta.mensajes.value = (listOf(m) + Ruta.mensajes.value.filter { it.clave != m.clave }).take(15)
@@ -229,6 +229,9 @@ class Escucha : NotificationListenerService() {
         textos.addView(TextView(this).apply { text = m.quien; setTextColor(0xFFFFFFFF.toInt()); textSize = 16f; maxLines = 1; typeface = android.graphics.Typeface.DEFAULT_BOLD })
         textos.addView(TextView(this).apply { text = m.texto; setTextColor(0xFFB8C0D0.toInt()); textSize = 14f; maxLines = 2 })
         caja.addView(textos)
+        if (m.abrir != null) caja.addView(boton(R.drawable.ic_wave, 0xFF2A2F3B.toInt(), 44) {
+            sacarAviso(); Ruta.abrirChat(this, m)
+        })
         caja.addView(boton(R.drawable.ic_reply, 0xFF30A46C.toInt(), 48) {
             sacarAviso(); Ruta.responderA.value = m.clave; Ruta.abrirMensajes.value = true; Ruta.volver(this)
         })
@@ -301,6 +304,9 @@ class Escucha : NotificationListenerService() {
             elevation = dp(10).toFloat()
         }
         fila.addView(boton(R.drawable.ic_nav, 0xFF6E8BFF.toInt(), 46) { Ruta.volver(this) })
+        fila.addView(boton(R.drawable.ic_mic, 0xFF30A46C.toInt(), 46) {
+            Ruta.pedirOrden.value = android.os.SystemClock.elapsedRealtime(); Ruta.volver(this)
+        })
         fila.addView(boton(R.drawable.ic_prev, 0xFF2A2F3B.toInt(), 46) { Ruta.anterior() })
         btnPlay = boton(R.drawable.ic_play, 0xFF2A2F3B.toInt(), 52) { Ruta.playPausa(this) }
         fila.addView(btnPlay)

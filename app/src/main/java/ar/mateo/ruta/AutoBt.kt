@@ -24,7 +24,7 @@ class AutoBt : BroadcastReceiver() {
                         .putExtra("auto", true))
                 }
             }
-            BluetoothDevice.ACTION_ACL_DISCONNECTED -> Ruta.terminar()
+            BluetoothDevice.ACTION_ACL_DISCONNECTED -> Ruta.terminar(c)
         }
     }
 }

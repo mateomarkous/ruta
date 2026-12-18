@@ -3,4 +3,6 @@
     <string name="divisor_desc">Ruta usa esto solo para mover la línea de la pantalla dividida y dejar Waze al tamaño que elegiste (por ejemplo 75%). No lee lo que escribís ni guarda nada.</string>
     <string name="atajo_terminar">Terminar viaje</string>
     <string name="atajo_terminar_largo">Terminar viaje y cerrar Ruta</string>
+    <string name="atajo_auto">Dónde estacioné</string>
+    <string name="atajo_auto_largo">Ir caminando hasta el auto</string>
 </resources>

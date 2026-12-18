@@ -24,8 +24,12 @@ data class Favorito(val nombre: String, val numero: String)
 /** Mensaje de WhatsApp tomado de su notificación (no se guarda: solo vive mientras Ruta está abierta). */
 data class Mensaje(
     val clave: String, val app: String, val quien: String, val texto: String, val hora: Long,
-    val responder: android.app.Notification.Action?, val leido: android.app.Notification.Action?
+    val responder: android.app.Notification.Action?, val leido: android.app.Notification.Action?,
+    /** Abre ese chat en WhatsApp (para mandar un audio desde ahí). */
+    val abrir: android.app.PendingIntent? = null
 )
+/** Dónde quedó el auto al terminar el último viaje. */
+data class Estacionado(val lat: Double, val lng: Double, val hora: Long)
 
 /** Estado compartido entre la pantalla, la barra flotante y el lector de notificaciones. */
 object Ruta {
@@ -57,6 +61,8 @@ object Ruta {
     @Volatile var pausaAuto = false
     /** Ya se abrió el mapa en este viaje (para no reabrirlo cuando no se usa pantalla dividida). */
     @Volatile var mapaAbierto = false
+    /** Pedido de escuchar una orden por voz (se cambia el número para pedir; 0 = nada). */
+    val pedirOrden = MutableStateFlow(0L)
 
     val APPS_MUSICA = listOf(
         "com.spotify.music" to "Spotify",
@@ -94,8 +100,28 @@ object Ruta {
     fun btAuto(c: Context) = prefs(c).getString("bt", "") ?: ""
     fun btNombre(c: Context) = prefs(c).getString("btn", "") ?: ""
     fun setBt(c: Context, mac: String, nombre: String) = prefs(c).edit().putString("bt", mac).putString("btn", nombre).apply()
-    fun claro(c: Context) = prefs(c).getBoolean("claro", false)
-    fun setClaro(c: Context, v: Boolean) = prefs(c).edit().putBoolean("claro", v).apply()
+    /** Tema: "auto" (claro de día, oscuro de noche), "oscuro" o "claro". Antes era solo claro sí/no. */
+    fun modoTema(c: Context) = prefs(c).getString("tema", null) ?: if (prefs(c).getBoolean("claro", false)) "claro" else "auto"
+    fun setModoTema(c: Context, v: String) = prefs(c).edit().putString("tema", v).apply()
+    fun recordarAuto(c: Context) = prefs(c).getBoolean("recordarAuto", true)
+    fun setRecordarAuto(c: Context, v: Boolean) = prefs(c).edit().putBoolean("recordarAuto", v).apply()
+    fun estacionado(c: Context): Estacionado? = runCatching {
+        val (a, b, h) = (prefs(c).getString("auto", "") ?: "").split("|")
+        Estacionado(a.toDouble(), b.toDouble(), h.toLong())
+    }.getOrNull()
+    /** Guarda dónde quedó el auto (última ubicación conocida, sin quedarse escuchando el GPS). */
+    @SuppressLint("MissingPermission")
+    fun guardarAuto(c: Context) {
+        if (!recordarAuto(c) || !tienePerm(c, Manifest.permission.ACCESS_FINE_LOCATION)) return
+        runCatching {
+            val lm = c.getSystemService(android.location.LocationManager::class.java)
+            val l = listOf("fused", android.location.LocationManager.GPS_PROVIDER, android.location.LocationManager.NETWORK_PROVIDER)
+                .mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
+                .maxByOrNull { it.time } ?: return
+            if (System.currentTimeMillis() - l.time > 30 * 60_000) return // muy vieja: mejor no guardar algo equivocado
+            prefs(c).edit().putString("auto", "${l.latitude}|${l.longitude}|${System.currentTimeMillis()}").apply()
+        }
+    }
     fun ultimaMusica(c: Context) = prefs(c).getString("musica", "") ?: ""
     fun setUltimaMusica(c: Context, p: String) = prefs(c).edit().putString("musica", p).apply()
     fun barraY(c: Context) = prefs(c).getInt("barraY", -1)
@@ -167,6 +193,8 @@ object Ruta {
         if (m == null) { val u = ultimaMusica(c); if (u.isNotBlank() && instalada(c, u)) reproducirEn(c, u) else abrirMusica(c); return }
         if (m.playbackState?.state == PlaybackState.STATE_PLAYING) m.transportControls.pause() else m.transportControls.play()
     }
+    fun pausar() { control?.transportControls?.pause() }
+    fun reanudar(c: Context) { if (control?.playbackState?.state != PlaybackState.STATE_PLAYING) playPausa(c) }
     fun siguiente() { control?.transportControls?.skipToNext() }
     fun anterior() { control?.transportControls?.skipToPrevious() }
 
@@ -214,7 +242,7 @@ object Ruta {
     }
 
     /** Termina el viaje: saca la barra flotante y el lector de notificaciones se desconecta (no gasta batería). */
-    fun terminar() { manejando.value = false; mensajes.value = emptyList(); nuevo.value = null; mapaAbierto = false; llegada.value = null }
+    fun terminar(c: Context) { guardarAuto(c); manejando.value = false; mensajes.value = emptyList(); nuevo.value = null; mapaAbierto = false; llegada.value = null }
 
     /** Responde un mensaje desde su notificación (como Android Auto). */
     fun responder(c: Context, m: Mensaje, texto: String): Boolean {
@@ -236,6 +264,26 @@ object Ruta {
     fun quitar(clave: String) {
         mensajes.value = mensajes.value.filter { it.clave != clave }
         if (nuevo.value?.clave == clave) nuevo.value = null
+    }
+
+    /** Abre el chat de ese mensaje en WhatsApp (para grabar un audio ahí). */
+    fun abrirChat(c: Context, m: Mensaje): Boolean {
+        val pi = m.abrir ?: return false
+        return runCatching {
+            val op = if (android.os.Build.VERSION.SDK_INT >= 34) android.app.ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED).toBundle() else null
+            pi.send(c, 0, null, null, null, null, op)
+        }.isSuccess
+    }
+
+    /** Lleva caminando hasta el auto (Google Maps a pie; si no está, cualquier app de mapas). */
+    fun irAlAuto(c: Context): Boolean {
+        val e = estacionado(c) ?: return false
+        val u = Uri.parse("https://www.google.com/maps/dir/?api=1&destination=${e.lat},${e.lng}&travelmode=walking")
+        val i = Intent(Intent.ACTION_VIEW, u).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (instalada(c, MAPS)) i.setPackage(MAPS)
+        return runCatching { c.startActivity(i) }.isSuccess ||
+            runCatching { c.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:${e.lat},${e.lng}?q=${e.lat},${e.lng}(Mi auto)")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
     }
 
     fun escucha(c: Context) = ComponentName(c, Escucha::class.java)

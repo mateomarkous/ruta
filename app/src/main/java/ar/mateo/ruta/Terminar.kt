@@ -14,7 +14,7 @@ import android.os.Looper
 class Terminar : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Ruta.terminar()
+        Ruta.terminar(this)
         // Cierra todas las ventanas de Ruta, incluida la de Recientes
         runCatching { getSystemService(ActivityManager::class.java).appTasks.forEach { it.finishAndRemoveTask() } }
         finishAndRemoveTask()

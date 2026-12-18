@@ -7,6 +7,11 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Órdenes por voz («llamá a Juan», «mandale un audio a Sofi») y Avisar que llego -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <!-- Recordar dónde estacionaste (solo se mira al terminar el viaje; nunca en segundo plano) -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <queries>
         <package android:name="com.waze" />
@@ -16,6 +21,11 @@
         <package android:name="deezer.android.app" />
         <package android:name="com.amazon.mp3" />
         <package android:name="com.apple.android.music" />
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.DIAL" />
         </intent>
@@ -55,6 +65,15 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!-- «Dónde estacioné»: abre el mapa caminando hasta el auto, sin abrir Ruta -->
+        <activity
+            android:name=".Auto"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- Lee la música que suena y las llamadas entrantes (no guarda nada) -->
         <service

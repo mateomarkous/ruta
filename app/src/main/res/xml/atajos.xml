@@ -11,4 +11,15 @@
             android:targetPackage="ar.mateo.ruta"
             android:targetClass="ar.mateo.ruta.Terminar" />
     </shortcut>
+    <shortcut
+        android:shortcutId="auto"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/atajo_auto"
+        android:shortcutLongLabel="@string/atajo_auto_largo">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="ar.mateo.ruta"
+            android:targetClass="ar.mateo.ruta.Auto" />
+    </shortcut>
 </shortcuts>

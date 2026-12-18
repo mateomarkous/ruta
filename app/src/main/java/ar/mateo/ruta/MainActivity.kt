@@ -15,7 +15,23 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.using
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -37,6 +53,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -67,9 +86,34 @@ val Oscuro = Paleta(Color(0xFF0B0C0F), Color(0xFF16181D), Color(0xFF242832), Col
     Color(0xFF6E8BFF), Color(0xFF4A63E8), Color(0x14FFFFFF))
 val Claro = Paleta(Color(0xFFF2F3F6), Color.White, Color(0xFFE8EAF0), Color(0xFF14161B), Color(0xFF6B7385),
     Color(0xFF4B6BFF), Color(0xFF3550E0), Color(0x12000000))
+/** De noche (con tema oscuro): negro total, encandila menos y gasta menos batería. */
+val Noche = Paleta(Color.Black, Color(0xFF0F1013), Color(0xFF1C1F26), Color.White, Color(0xFF8E97A8),
+    Color(0xFF6E8BFF), Color(0xFF4A63E8), Color(0x12FFFFFF))
 val Verde = Color(0xFF30A46C)
 val Rojo = Color(0xFFE5484D)
 val Ambar = Color(0xFFF5A524)
+
+/** Un color por persona (siempre el mismo para cada nombre), para reconocerla de un vistazo. */
+val ColoresContacto = listOf(Color(0xFF30A46C), Color(0xFF5B7CFA), Color(0xFFE59A1A), Color(0xFF12A594),
+    Color(0xFFF76B15), Color(0xFF2F9BD6), Color(0xFF6C9A2E), Color(0xFF7C8799))
+fun colorDe(nombre: String) = ColoresContacto[(simple(nombre).hashCode() and 0x7fffffff) % ColoresContacto.size]
+
+/** Botones que se achican un poquito al apretarlos (se siente el toque). */
+class Presion(val fuente: MutableInteractionSource, val escala: Float)
+@Composable
+fun rememberPresion(): Presion {
+    val f = remember { MutableInteractionSource() }
+    val apretado by f.collectIsPressedAsState()
+    val e by animateFloatAsState(if (apretado) 0.93f else 1f, spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMedium), label = "presion")
+    return Presion(f, e)
+}
+fun Modifier.escala(p: Presion) = graphicsLayer { scaleX = p.escala; scaleY = p.escala }
+fun Modifier.toque(p: Presion, enabled: Boolean = true, accion: () -> Unit) = clickable(p.fuente, null, enabled = enabled) { accion() }
+
+/** Pide escuchar una orden por voz (la escucha la pantalla principal). */
+fun escucharOrden() { Ruta.pedirOrden.value = SystemClock.elapsedRealtime() }
+/** Abre la hoja «Avisar que llego». */
+val PedirAviso = mutableStateOf(false)
 
 private val R24 = RoundedCornerShape(24.dp)
 private val R18 = RoundedCornerShape(18.dp)
@@ -119,20 +163,198 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/** A quién se le avisa que llegás: alguien que te escribió en el viaje, un favorito o un contacto elegido. */
+data class Destinatario(val nombre: String, val mensaje: Mensaje? = null, val contacto: Contacto? = null)
+
 @Composable
 fun App(refresco: Int) {
     val c = LocalContext.current
-    var claro by remember { mutableStateOf(Ruta.claro(c)) }
-    val p = if (claro) Claro else Oscuro
+    var modo by remember { mutableStateOf(Ruta.modoTema(c)) }
+    val ahora = reloj()
+    val dia = remember(ahora.time / 60_000) { Ruta.estacionado(c)?.let { Sol.esDeDia(it.lat, it.lng) } ?: Sol.esDeDia() }
+    val claro = modo == "claro" || (modo == "auto" && dia)
+    val p = when { claro -> Claro; !dia -> Noche; else -> Oscuro }
     var ajustes by remember { mutableStateOf(false) }
     val llamada by Ruta.llamada.collectAsState()
     DisposableEffect(ajustes) { Ruta.pausaAuto = ajustes; onDispose { Ruta.pausaAuto = false } }
+    // Las barras del celu (hora y botones de abajo) con el mismo fondo que Ruta
+    val ventana = (c as? android.app.Activity)?.window
+    SideEffect {
+        ventana?.let { w ->
+            w.statusBarColor = p.fondo.toArgb(); w.navigationBarColor = p.fondo.toArgb()
+            androidx.core.view.WindowCompat.getInsetsController(w, w.decorView).apply {
+                isAppearanceLightStatusBars = claro; isAppearanceLightNavigationBars = claro
+            }
+        }
+    }
+
+    // ---------- Órdenes por voz ----------
+    val ejecutar = remember { arrayOf<(Orden) -> Unit>({}) }
+    var pendiente by remember { mutableStateOf<Orden?>(null) }
+    var noEntendi by remember { mutableStateOf<String?>(null) }
+    var avisarA by remember { mutableStateOf<Destinatario?>(null) }
+    val pedirAviso by PedirAviso
+    val pedirContactos = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        val o = pendiente; pendiente = null
+        if (o != null) { if (ok) ejecutar[0](o) else mostrarAviso(c, "Sin permiso de Contactos solo puedo usar tus favoritos") }
+    }
+    val escuchar = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        val t = r.data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull() ?: return@rememberLauncherForActivityResult
+        ejecutar[0](Voz.entender(t))
+    }
+    val pedido by Ruta.pedirOrden.collectAsState()
+    LaunchedEffect(pedido) {
+        if (pedido == 0L) return@LaunchedEffect
+        Ruta.pedirOrden.value = 0L
+        Ruta.saltearAuto = true
+        runCatching {
+            escuchar.launch(Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "es-AR")
+                .putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "¿Qué hacemos?"))
+        }.onFailure { mostrarAviso(c, "Este celu no tiene reconocimiento de voz") }
+    }
+    /** Busca a alguien; si hace falta el permiso de Contactos, lo pide y repite la orden. */
+    fun buscarO(o: Orden, quien: String): Contacto? {
+        val k = Voz.buscar(c, quien)
+        if (k == null && !Voz.tieneContactos(c)) { pendiente = o; Ruta.saltearAuto = true; pedirContactos.launch(Manifest.permission.READ_CONTACTS) }
+        else if (k == null) mostrarAviso(c, "No encontré a «$quien» en tus contactos")
+        return k
+    }
+    ejecutar[0] = { o ->
+        when (o) {
+            is Orden.Llamar -> buscarO(o, o.quien)?.let { mostrarAviso(c, "Llamando a ${it.nombre}"); Ruta.llamar(c, it.numero) }
+            is Orden.Ir -> {
+                val d = Ruta.destinos(c).map { it to Voz.parecido(it.nombre, o.donde) }.filter { it.second >= 2 }.maxByOrNull { it.second }?.first
+                Ruta.navegar(c, d ?: Destino(o.donde, o.donde))
+            }
+            is Orden.Audio -> {
+                val m = Voz.mensajeDe(o.quien)
+                if (m == null || !Ruta.abrirChat(c, m)) buscarO(o, o.quien)?.let {
+                    if (!Voz.abrirWhatsApp(c, it)) mostrarAviso(c, "No pude abrir el chat de ${it.nombre}")
+                }
+            }
+            is Orden.Responder -> {
+                val m = Voz.mensajeDe(o.quien)
+                if (m?.responder != null) { Ruta.responderA.value = m.clave; Ruta.abrirMensajes.value = true }
+                else buscarO(o, o.quien)?.let {
+                    mostrarAviso(c, "No hay mensajes de ${it.nombre} en este viaje: te abro su chat")
+                    Voz.abrirWhatsApp(c, it)
+                }
+            }
+            is Orden.Avisar -> {
+                val q = o.quien
+                if (q == null) { PedirAviso.value = true }
+                else {
+                    val m = Voz.mensajeDe(q)?.takeIf { Voz.parecido(it.quien, q) >= 3 }
+                    if (m != null) { avisarA = Destinatario(m.quien, mensaje = m) }
+                    else buscarO(o, q)?.let { avisarA = Destinatario(it.nombre, contacto = it) }
+                }
+            }
+            is Orden.Musica -> o.app?.let { Ruta.reproducirEn(c, it) } ?: Ruta.reanudar(c)
+            Orden.Pausa -> Ruta.pausar()
+            Orden.Siguiente -> Ruta.siguiente()
+            Orden.Anterior -> Ruta.anterior()
+            Orden.Mensajes -> { Ruta.abrirMensajes.value = true }
+            Orden.Auto -> if (!Ruta.irAlAuto(c)) mostrarAviso(c, "Todavía no sé dónde quedó el auto")
+            Orden.Mapa -> Ruta.abrirMapa(c)
+            Orden.Terminar -> { Ruta.terminar(c); (c as? ComponentActivity)?.finishAndRemoveTask() }
+            is Orden.NoEntendi -> { noEntendi = o.texto }
+        }
+        Unit
+    }
 
     Box(Modifier.fillMaxSize().background(p.fondo).systemBarsPadding()) {
-        if (ajustes) Ajustes(p, refresco, claro, { claro = it; Ruta.setClaro(c, it) }) { ajustes = false }
-        else Inicio(p, refresco) { ajustes = true }
+        AnimatedContent(ajustes, transitionSpec = {
+            (fadeIn(tween(240)) + slideInHorizontally(tween(260)) { if (targetState) it / 6 else -it / 6 }) togetherWith fadeOut(tween(160))
+        }, label = "pantalla") { verAjustes ->
+            if (verAjustes) Ajustes(p, refresco, modo, { modo = it; Ruta.setModoTema(c, it) }) { ajustes = false }
+            else Inicio(p, refresco) { ajustes = true }
+        }
         Dialogo.value?.invoke()
-        llamada?.let { PantallaLlamada(p, it) }
+        if (pedirAviso) ElegirAviso(p, { PedirAviso.value = false }) { PedirAviso.value = false; avisarA = it }
+        avisarA?.let { d -> ConfirmarAviso(p, d) { avisarA = null } }
+        noEntendi?.let { t -> NoEntendi(p, t, { noEntendi = null }) { noEntendi = null; escucharOrden() } }
+        AnimatedContent(llamada, transitionSpec = { (fadeIn(tween(200)) togetherWith fadeOut(tween(200))) using null }, label = "llamada") { l ->
+            if (l != null) PantallaLlamada(p, l) else Box(Modifier)
+        }
+    }
+}
+
+/** Hoja «Avisar que llego»: vos elegís a quién. */
+@Composable
+fun ElegirAviso(p: Paleta, cerrar: () -> Unit, elegido: (Destinatario) -> Unit) {
+    val c = LocalContext.current
+    val mensajes by Ruta.mensajes.collectAsState()
+    val escribieron = mensajes.distinctBy { it.quien }
+    val favs = remember { Ruta.favoritos(c) }.filter { f -> escribieron.none { Voz.parecido(it.quien, f.nombre) >= 4 } }
+    val otro = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        val uri = r.data?.data ?: return@rememberLauncherForActivityResult
+        c.contentResolver.query(uri, arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER), null, null, null)?.use {
+            if (it.moveToFirst()) {
+                val k = Voz.completar(c, Contacto(it.getString(0) ?: "", it.getString(1) ?: ""))
+                if (k.numero.isNotBlank()) elegido(Destinatario(k.nombre, contacto = k))
+            }
+        }
+    }
+    BackHandler { cerrar() }
+    Hoja(p, cerrar) {
+        Text("Avisar que llego", color = p.texto, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("«${Voz.textoLlegada()}» · Elegí a quién mandárselo", color = p.suave, fontSize = 14.sp)
+        if (escribieron.isNotEmpty()) Titulo(p, "TE ESCRIBIERON EN ESTE VIAJE")
+        escribieron.forEach { m -> Persona(p, m.quien, "Sale directo desde Ruta") { elegido(Destinatario(m.quien, mensaje = m)) } }
+        if (favs.isNotEmpty()) Titulo(p, "FAVORITOS")
+        favs.forEach { f -> Persona(p, f.nombre, "Se abre WhatsApp con el texto listo") { elegido(Destinatario(f.nombre, contacto = Voz.completar(c, Contacto(f.nombre, f.numero)))) } }
+        Boton("Elegir otro contacto", p.boton, p.texto, Modifier.fillMaxWidth().height(52.dp), icono = R.drawable.ic_plus) {
+            Ruta.saltearAuto = true
+            otro.launch(Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI))
+        }
+    }
+}
+
+@Composable
+fun Persona(p: Paleta, nombre: String, sub: String, accion: () -> Unit) {
+    val pr = rememberPresion()
+    Row(Modifier.fillMaxWidth().escala(pr).clip(RoundedCornerShape(16.dp)).background(p.boton).toque(pr) { accion() }.padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Inicial(nombre, 42.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(nombre, color = p.texto, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(sub, color = p.suave, fontSize = 12.sp)
+        }
+        Icon(painterResource(R.drawable.ic_send), null, tint = p.acento, modifier = Modifier.size(20.dp))
+    }
+}
+
+/** Confirmación antes de mandar: Ruta nunca manda nada sola. */
+@Composable
+fun ConfirmarAviso(p: Paleta, d: Destinatario, cerrar: () -> Unit) {
+    val c = LocalContext.current
+    val texto = remember { Voz.textoLlegada() }
+    BackHandler { cerrar() }
+    Confirmar(p, "¿Le mandás «$texto» a ${d.nombre}?", "Enviar", cerrar, colorSi = Verde) {
+        val m = d.mensaje ?: Voz.mensajeDe(d.nombre)?.takeIf { Voz.parecido(it.quien, d.nombre) >= 4 }
+        if (m?.responder != null && Ruta.responder(c, m, texto)) mostrarAviso(c, "Enviado a ${d.nombre}")
+        else {
+            val k = d.contacto ?: Voz.buscar(c, d.nombre)
+            if (k != null && Voz.abrirWhatsApp(c, k, texto)) mostrarAviso(c, "Tocá Enviar en WhatsApp")
+            else mostrarAviso(c, "No pude abrir el chat de ${d.nombre}")
+        }
+        cerrar()
+    }
+}
+
+/** Cuando Ruta no entendió la orden: muestra qué escuchó y ejemplos. */
+@Composable
+fun NoEntendi(p: Paleta, texto: String, cerrar: () -> Unit, otraVez: () -> Unit) {
+    BackHandler { cerrar() }
+    Hoja(p, cerrar) {
+        Text("No te entendí", color = p.texto, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("Escuché «$texto». Probá con algo así:", color = p.suave, fontSize = 14.sp)
+        Voz.EJEMPLOS.forEach { Text(it, color = p.texto, fontSize = 15.sp) }
+        Spacer(Modifier.height(4.dp))
+        Boton("Decilo otra vez", p.acento, Color.White, Modifier.fillMaxWidth().height(54.dp), icono = R.drawable.ic_mic) { otraVez() }
     }
 }
 
@@ -146,7 +368,7 @@ fun Inicio(p: Paleta, refresco: Int, abrirAjustes: () -> Unit) {
     val pedido by Ruta.abrirMensajes.collectAsState()
     LaunchedEffect(pedido) { if (pedido) { verMensajes = true; Ruta.abrirMensajes.value = false } }
     DisposableEffect(verMensajes) { if (verMensajes) Ruta.pausaAuto = true; onDispose { Ruta.pausaAuto = false } }
-    val terminar = { Ruta.terminar(); (c as? ComponentActivity)?.finishAndRemoveTask(); Unit }
+    val terminar = { Ruta.terminar(c); (c as? ComponentActivity)?.finishAndRemoveTask(); Unit }
     val cerrarMensajes = {
         verMensajes = false
         // Si se vino a responder desde Waze, vuelve a dejar Waze al lado
@@ -183,7 +405,10 @@ fun Inicio(p: Paleta, refresco: Int, abrirAjustes: () -> Unit) {
             }
         }
         AvisoMensaje(p) { verMensajes = true }
-        if (verMensajes) Mensajes(p, cerrarMensajes)
+        AnimatedVisibility(verMensajes, enter = slideInVertically(tween(280)) { it / 8 } + fadeIn(tween(220)),
+            exit = slideOutVertically(tween(200)) { it / 8 } + fadeOut(tween(180))) {
+            Mensajes(p, cerrarMensajes) { verMensajes = false }
+        }
     }
 }
 
@@ -219,7 +444,8 @@ fun Compacto(p: Paleta, abrirMensajes: () -> Unit, terminar: () -> Unit) {
             Redondo(R.drawable.ic_next, p.boton, p.texto, 42.dp) { Ruta.siguiente() }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            favs.take(3).forEach { f -> Inicial(f.nombre, 44.dp) { Ruta.llamar(c, f.numero) } }
+            favs.take(2).forEach { f -> Inicial(f.nombre, 44.dp) { Ruta.llamar(c, f.numero) } }
+            Redondo(R.drawable.ic_mic, p.acento, Color.White, 48.dp, degradado = p.acento2) { escucharOrden() }
             Redondo(R.drawable.ic_dial, p.boton, p.texto, 44.dp) { Ruta.teclado(c) }
             Redondo(R.drawable.ic_pin, if (verDestinos) p.acento else p.boton, if (verDestinos) Color.White else p.texto, 44.dp) { verDestinos = !verDestinos }
             BotonMensajes(p, 44.dp, abrirMensajes)
@@ -236,6 +462,8 @@ fun BarraChica(p: Paleta, abrirAjustes: () -> Unit, abrirMensajes: () -> Unit, t
         Text(SimpleDateFormat("HH:mm", Locale("es", "AR")).format(ahora), color = p.texto, fontSize = 30.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.width(10.dp))
         Box(Modifier.weight(1f)) { Llegada(p) }
+        Redondo(R.drawable.ic_mic, p.acento, Color.White, 44.dp, degradado = p.acento2) { escucharOrden() }
+        Spacer(Modifier.width(8.dp))
         BotonMensajes(p, 44.dp, abrirMensajes)
         Spacer(Modifier.width(8.dp))
         Redondo(R.drawable.ic_flag, p.boton, Rojo, 44.dp) { terminar() }
@@ -288,6 +516,22 @@ fun Destinos(p: Paleta, abrirAjustes: (() -> Unit)?, alTocar: () -> Unit = {}) {
             val casa = d.nombre.lowercase().let { "casa" in it || "home" in it }
             Chip(p, if (casa) R.drawable.ic_home else R.drawable.ic_pin, d.nombre) { Ruta.navegar(c, d); alTocar() }
         }
+        val auto = remember { Ruta.estacionado(c)?.takeIf { System.currentTimeMillis() - it.hora < 48 * 3_600_000L } }
+        if (auto != null) Chip(p, R.drawable.ic_car, "Mi auto · " + SimpleDateFormat("HH:mm", Locale("es", "AR")).format(Date(auto.hora))) {
+            Ruta.irAlAuto(c); alTocar()
+        }
+    }
+}
+
+/** Píldora chica (por ejemplo «Avisar que llego» al lado de la hora de llegada). */
+@Composable
+fun ChipChico(p: Paleta, icono: Int, texto: String, accion: () -> Unit) {
+    val pr = rememberPresion()
+    Row(Modifier.escala(pr).clip(RoundedCornerShape(50)).background(p.acento.copy(alpha = .16f)).toque(pr) { accion() }
+        .padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(icono), null, tint = p.acento, modifier = Modifier.size(15.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(texto, color = p.acento, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 
@@ -296,9 +540,10 @@ fun mostrarAviso(c: android.content.Context, t: String) = android.widget.Toast.m
 @Composable
 fun Chip(p: Paleta, icono: Int, texto: String, accion: () -> Unit) {
     val hf = LocalHapticFeedback.current
-    Row(Modifier.height(44.dp).shadow(4.dp, RoundedCornerShape(50)).clip(RoundedCornerShape(50)).background(p.tarjeta)
+    val pr = rememberPresion()
+    Row(Modifier.height(44.dp).escala(pr).shadow(4.dp, RoundedCornerShape(50)).clip(RoundedCornerShape(50)).background(p.tarjeta)
         .border(1.dp, p.borde, RoundedCornerShape(50))
-        .clickable { hf.performHapticFeedback(HapticFeedbackType.TextHandleMove); accion() }.padding(horizontal = 16.dp),
+        .toque(pr) { hf.performHapticFeedback(HapticFeedbackType.TextHandleMove); accion() }.padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Icon(painterResource(icono), null, tint = p.acento, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(8.dp))
@@ -309,20 +554,29 @@ fun Chip(p: Paleta, icono: Int, texto: String, accion: () -> Unit) {
 /** Aviso arriba cuando entra un WhatsApp (dentro de Ruta). Se va solo a los 10 segundos. */
 @Composable
 fun AvisoMensaje(p: Paleta, abrir: () -> Unit) {
+    val c = LocalContext.current
     val m by Ruta.nuevo.collectAsState()
-    val actual = m ?: return
-    LaunchedEffect(actual) { delay(10_000); if (Ruta.nuevo.value == actual) Ruta.nuevo.value = null }
-    Box(Modifier.fillMaxWidth().padding(12.dp)) {
-        Row(Modifier.fillMaxWidth().shadow(16.dp, R24).clip(R24).background(p.tarjeta).border(1.dp, p.borde, R24)
-            .clickable { Ruta.nuevo.value = null; abrir() }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Cuadradito(R.drawable.ic_chat, Verde)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(actual.quien, color = p.texto, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(actual.texto, color = p.suave, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    LaunchedEffect(m) { val actual = m ?: return@LaunchedEffect; delay(10_000); if (Ruta.nuevo.value == actual) Ruta.nuevo.value = null }
+    AnimatedContent(m, transitionSpec = {
+        ((slideInVertically(tween(300)) { -it } + fadeIn(tween(220))) togetherWith (slideOutVertically(tween(220)) { -it } + fadeOut(tween(180)))) using null
+    }, label = "aviso") { actual ->
+        if (actual == null) Box(Modifier) else Box(Modifier.fillMaxWidth().padding(12.dp)) {
+            val pr = rememberPresion()
+            Row(Modifier.fillMaxWidth().escala(pr).shadow(16.dp, R24).clip(R24).background(p.tarjeta).border(1.dp, p.borde, R24)
+                .toque(pr) { Ruta.nuevo.value = null; abrir() }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Inicial(actual.quien, 42.dp)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(actual.quien, color = p.texto, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(actual.texto, color = p.suave, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                Spacer(Modifier.width(8.dp))
+                if (actual.abrir != null) {
+                    Redondo(R.drawable.ic_wave, p.boton, p.texto, 44.dp) { Ruta.nuevo.value = null; Ruta.abrirChat(c, actual) }
+                    Spacer(Modifier.width(8.dp))
+                }
+                Redondo(R.drawable.ic_mic, Verde, Color.White, 48.dp) { Ruta.nuevo.value = null; Ruta.responderA.value = actual.clave; abrir() }
             }
-            Spacer(Modifier.width(8.dp))
-            Redondo(R.drawable.ic_mic, Verde, Color.White, 48.dp) { Ruta.nuevo.value = null; Ruta.responderA.value = actual.clave; abrir() }
         }
     }
 }
@@ -331,7 +585,7 @@ val RespuestasRapidas = listOf("Estoy manejando, te escribo después 🚗", "Ya 
 
 /** Mensajes de WhatsApp: ver, responder (rápidas o dictando), marcar leído. */
 @Composable
-fun Mensajes(p: Paleta, cerrar: () -> Unit) {
+fun Mensajes(p: Paleta, cerrar: () -> Unit, salir: () -> Unit) {
     val c = LocalContext.current
     val lista by Ruta.mensajes.collectAsState()
     var abierto by remember { mutableStateOf<Mensaje?>(null) }
@@ -369,6 +623,7 @@ fun Mensajes(p: Paleta, cerrar: () -> Unit) {
                 Text("Mensajes", color = p.texto, fontSize = 28.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 Redondo(R.drawable.ic_close, p.tarjeta, p.suave, 46.dp) { cerrar() }
             }
+            Boton("Avisar que llego", p.tarjeta, p.texto, Modifier.fillMaxWidth().height(50.dp), icono = R.drawable.ic_send) { PedirAviso.value = true }
             if (aviso.isNotBlank()) Text(aviso, color = Verde, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             if (lista.isEmpty()) Tarjeta(p, Modifier.fillMaxWidth()) {
                 Text("No hay mensajes nuevos de WhatsApp mientras manejás.", color = p.suave, fontSize = 15.sp)
@@ -377,9 +632,7 @@ fun Mensajes(p: Paleta, cerrar: () -> Unit) {
                 Tarjeta(p, Modifier.fillMaxWidth()) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(38.dp).clip(CircleShape).background(Verde.copy(alpha = .18f)), contentAlignment = Alignment.Center) {
-                                Text(iniciales(m.quien), color = Verde, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                            }
+                            Inicial(m.quien, 40.dp)
                             Spacer(Modifier.width(10.dp))
                             Text(m.quien, color = p.texto, fontSize = 17.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(SimpleDateFormat("HH:mm", Locale("es", "AR")).format(Date(m.hora)), color = p.suave, fontSize = 13.sp)
@@ -396,9 +649,13 @@ fun Mensajes(p: Paleta, cerrar: () -> Unit) {
                                 Boton("Dictar respuesta", p.acento, Color.White, Modifier.fillMaxWidth().height(54.dp), icono = R.drawable.ic_mic) { empezarDictado() }
                                 RespuestasRapidas.forEach { r -> Opcion(p, r) { enviar(m, r) } }
                             }
-                        } else Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (m.responder != null) Boton("Responder", Verde, Color.White, Modifier.weight(1f).height(50.dp), icono = R.drawable.ic_mic) {
+                        } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (m.responder != null) Boton("Responder", Verde, Color.White, Modifier.weight(1.3f).height(50.dp), icono = R.drawable.ic_mic) {
                                 abierto = m; dictado = ""; empezarDictado()
+                            }
+                            // Audio: abre ese chat en WhatsApp para grabarlo ahí (WhatsApp no deja mandar audios desde otra app)
+                            if (m.abrir != null) Boton("Audio", p.boton, p.texto, Modifier.weight(1f).height(50.dp), icono = R.drawable.ic_wave) {
+                                salir(); Ruta.abrirChat(c, m)
                             }
                             Boton("Leído", p.boton, p.texto, Modifier.weight(1f).height(50.dp)) { Ruta.marcarLeido(m) }
                         }
@@ -414,16 +671,23 @@ fun Encabezado(p: Paleta, abrirAjustes: () -> Unit, abrirMensajes: () -> Unit) {
     val ahora = reloj()
     val hora = SimpleDateFormat("HH:mm", Locale("es", "AR")).format(ahora)
     val fecha = SimpleDateFormat("EEEE d 'de' MMMM", Locale("es", "AR")).format(ahora).replaceFirstChar { it.uppercase() }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(hora, color = p.texto, fontSize = 48.sp, fontWeight = FontWeight.Bold, lineHeight = 50.sp)
-            Text(fecha, color = p.suave, fontSize = 14.sp)
-            Spacer(Modifier.height(6.dp))
-            Llegada(p)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(hora, color = p.texto, fontSize = 48.sp, fontWeight = FontWeight.Bold, lineHeight = 50.sp)
+                Text(fecha, color = p.suave, fontSize = 14.sp)
+            }
+            Redondo(R.drawable.ic_mic, p.acento, Color.White, 56.dp, degradado = p.acento2) { escucharOrden() }
+            Spacer(Modifier.width(10.dp))
+            BotonMensajes(p, 50.dp, abrirMensajes)
+            Spacer(Modifier.width(10.dp))
+            Redondo(R.drawable.ic_gear, p.tarjeta, p.suave, 50.dp) { abrirAjustes() }
         }
-        BotonMensajes(p, 50.dp, abrirMensajes)
-        Spacer(Modifier.width(10.dp))
-        Redondo(R.drawable.ic_gear, p.tarjeta, p.suave, 50.dp) { abrirAjustes() }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Llegada(p)
+            Spacer(Modifier.width(8.dp))
+            ChipChico(p, R.drawable.ic_send, "Avisar que llego") { PedirAviso.value = true }
+        }
     }
 }
 
@@ -435,8 +699,10 @@ fun Mapa(p: Paleta) {
     val otro = if (principal == Ruta.WAZE) Ruta.MAPS else Ruta.WAZE
     val sub = if (Ruta.dividida(c)) "Arriba, al ${Ruta.porcentaje(c)}% de la pantalla" else "La barra de Ruta queda flotando"
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.weight(1f).height(96.dp).shadow(12.dp, R24).clip(R24)
-            .background(Brush.linearGradient(listOf(p.acento, p.acento2))).clickable { Ruta.abrirMapa(c) }.padding(18.dp)) {
+        val pr = rememberPresion()
+        val pr2 = rememberPresion()
+        Box(Modifier.weight(1f).height(96.dp).escala(pr).shadow(12.dp, R24).clip(R24)
+            .background(Brush.linearGradient(listOf(p.acento, p.acento2))).toque(pr) { Ruta.abrirMapa(c) }.padding(18.dp)) {
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(52.dp).clip(CircleShape).background(Color.White.copy(alpha = .18f)), contentAlignment = Alignment.Center) {
                     Icon(painterResource(R.drawable.ic_nav), null, tint = Color.White, modifier = Modifier.size(28.dp))
@@ -448,8 +714,8 @@ fun Mapa(p: Paleta) {
                 }
             }
         }
-        Box(Modifier.width(84.dp).height(96.dp).shadow(6.dp, R24).clip(R24).background(p.tarjeta).border(1.dp, p.borde, R24)
-            .clickable { Ruta.abrirMapa(c, otro) }, contentAlignment = Alignment.Center) {
+        Box(Modifier.width(84.dp).height(96.dp).escala(pr2).shadow(6.dp, R24).clip(R24).background(p.tarjeta).border(1.dp, p.borde, R24)
+            .toque(pr2) { Ruta.abrirMapa(c, otro) }, contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(painterResource(R.drawable.ic_nav), null, tint = p.suave, modifier = Modifier.size(24.dp))
                 Spacer(Modifier.height(4.dp))
@@ -554,8 +820,9 @@ fun Llamadas(p: Paleta) {
     Tarjeta(p, Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Top) {
             favs.forEach { f ->
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(62.dp)
-                    .combinedClickable(onClick = { Ruta.llamar(c, f.numero) },
+                val pr = rememberPresion()
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(62.dp).escala(pr)
+                    .combinedClickable(interactionSource = pr.fuente, indication = null, onClick = { Ruta.llamar(c, f.numero) },
                         onLongClick = { hf.performHapticFeedback(HapticFeedbackType.LongPress); borrar = f })) {
                     Inicial(f.nombre, 56.dp, null)
                     Spacer(Modifier.height(5.dp))
@@ -583,9 +850,11 @@ fun Llamadas(p: Paleta) {
 /** Círculo verde con las iniciales de un favorito. */
 @Composable
 fun Inicial(nombre: String, tam: Dp, accion: (() -> Unit)? = null) {
-    var m = Modifier.size(tam).shadow(5.dp, CircleShape).clip(CircleShape)
-        .background(Brush.linearGradient(listOf(Color(0xFF3CB97C), Verde)))
-    if (accion != null) m = m.clickable { accion() }
+    val col = colorDe(nombre)
+    val pr = rememberPresion()
+    var m = Modifier.size(tam).escala(pr).shadow(5.dp, CircleShape).clip(CircleShape)
+        .background(Brush.linearGradient(listOf(lerp(col, Color.White, .14f), col)))
+    if (accion != null) m = m.toque(pr) { accion() }
     Box(m, contentAlignment = Alignment.Center) {
         Text(iniciales(nombre), color = Color.White, fontSize = (tam.value * .32f).sp, fontWeight = FontWeight.Bold)
     }
@@ -625,7 +894,7 @@ fun PantallaLlamada(p: Paleta, l: Llamada) {
 // ---------------- Ajustes ----------------
 @SuppressLint("MissingPermission")
 @Composable
-fun Ajustes(p: Paleta, refresco: Int, claro: Boolean, setClaro: (Boolean) -> Unit, cerrar: () -> Unit) {
+fun Ajustes(p: Paleta, refresco: Int, modo: String, setModo: (String) -> Unit, cerrar: () -> Unit) {
     val c = LocalContext.current
     var r by remember { mutableIntStateOf(0) }
     val permisos = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r++ }
@@ -640,6 +909,7 @@ fun Ajustes(p: Paleta, refresco: Int, claro: Boolean, setClaro: (Boolean) -> Uni
     var nuevoDestino by remember { mutableStateOf(false) }
     var bt by remember { mutableStateOf(Ruta.btNombre(c)) }
     var elegirBt by remember { mutableStateOf(false) }
+    var recordar by remember { mutableStateOf(Ruta.recordarAuto(c)) }
     BackHandler { if (nuevoDestino) nuevoDestino = false else if (elegirBt) elegirBt = false else cerrar() }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -661,6 +931,12 @@ fun Ajustes(p: Paleta, refresco: Int, claro: Boolean, setClaro: (Boolean) -> Uni
             }
             Permiso(p, "Waze al ${porc}% solo (Accesibilidad)", "En Accesibilidad › Apps instaladas › «Ruta: Waze al 75%» › prender", Ruta.tieneAccesibilidad(c)) {
                 Ruta.saltearAuto = true; c.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            Permiso(p, "Contactos", "Para «Llamá a…», los audios y Avisar que llego por voz", Ruta.tienePerm(c, Manifest.permission.READ_CONTACTS)) {
+                Ruta.saltearAuto = true; permisos.launch(arrayOf(Manifest.permission.READ_CONTACTS))
+            }
+            Permiso(p, "Ubicación", "Para recordar dónde estacionaste (solo se mira al terminar el viaje)", Ruta.tienePerm(c, Manifest.permission.ACCESS_FINE_LOCATION)) {
+                Ruta.saltearAuto = true; permisos.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
             }
             Permiso(p, "Bluetooth", "Solo si querés que Ruta se abra sola en el auto", Ruta.tienePerm(c, Manifest.permission.BLUETOOTH_CONNECT)) {
                 Ruta.saltearAuto = true; permisos.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
@@ -724,6 +1000,40 @@ fun Ajustes(p: Paleta, refresco: Int, claro: Boolean, setClaro: (Boolean) -> Uni
             voz = it; Ruta.setLeerVoz(c, it)
         }
 
+        Titulo(p, "ÓRDENES POR VOZ")
+        Tarjeta(p, Modifier.fillMaxWidth()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Cuadradito(R.drawable.ic_mic, p.acento)
+                    Spacer(Modifier.width(12.dp))
+                    Text("Tocá el micrófono y decí, por ejemplo:", color = p.texto, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.height(2.dp))
+                Voz.EJEMPLOS.forEach { Text(it, color = p.suave, fontSize = 14.sp) }
+            }
+        }
+
+        Titulo(p, "DÓNDE ESTACIONÉ")
+        Interruptor(p, "Recordar dónde dejé el auto", "Al terminar el viaje guarda el lugar. Después lo encontrás en «Mi auto», diciendo «¿Dónde estacioné?» o manteniendo apretado el ícono de Ruta.", recordar) {
+            recordar = it; Ruta.setRecordarAuto(c, it)
+            if (it && !Ruta.tienePerm(c, Manifest.permission.ACCESS_FINE_LOCATION)) {
+                Ruta.saltearAuto = true; permisos.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+            }
+        }
+        Ruta.estacionado(c)?.let { e ->
+            Tarjeta(p, Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Cuadradito(R.drawable.ic_car, Verde)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Último lugar guardado", color = p.texto, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Text(SimpleDateFormat("EEEE d 'a las' HH:mm", Locale("es", "AR")).format(Date(e.hora)).replaceFirstChar { it.uppercase() }, color = p.suave, fontSize = 13.sp)
+                    }
+                    Text("Ir", color = p.acento, fontWeight = FontWeight.SemiBold, modifier = Modifier.clickable { Ruta.irAlAuto(c) }.padding(8.dp))
+                }
+            }
+        }
+
         Titulo(p, "ABRIR SOLA EN EL AUTO")
         Tarjeta(p, Modifier.fillMaxWidth().clickable {
             if (Ruta.tienePerm(c, Manifest.permission.BLUETOOTH_CONNECT)) elegirBt = true
@@ -739,7 +1049,18 @@ fun Ajustes(p: Paleta, refresco: Int, claro: Boolean, setClaro: (Boolean) -> Uni
         }
 
         Titulo(p, "APARIENCIA")
-        Interruptor(p, "Tema claro", "Apagado = tema oscuro (recomendado de noche)", claro, setClaro)
+        Tarjeta(p, Modifier.fillMaxWidth()) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Tema", color = p.texto, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Pildora(p, "Automático", modo == "auto", Modifier.weight(1.3f)) { setModo("auto") }
+                    Pildora(p, "Oscuro", modo == "oscuro", Modifier.weight(1f)) { setModo("oscuro") }
+                    Pildora(p, "Claro", modo == "claro", Modifier.weight(1f)) { setModo("claro") }
+                }
+                Text("Automático: claro de día y oscuro cuando se pone el sol. De noche el fondo pasa a negro total para encandilar menos.",
+                    color = p.suave, fontSize = 13.sp, lineHeight = 18.sp)
+            }
+        }
         Spacer(Modifier.height(10.dp))
         Text("Ruta v${BuildConfig.VERSION_NAME}", color = p.suave, fontSize = 12.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
     }
@@ -776,10 +1097,18 @@ fun Ajustes(p: Paleta, refresco: Int, claro: Boolean, setClaro: (Boolean) -> Uni
 /** Hoja que sube desde abajo. */
 @Composable
 fun Hoja(p: Paleta, cerrar: () -> Unit, contenido: @Composable ColumnScope.() -> Unit) {
-    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .5f)).clickable { cerrar() }, contentAlignment = Alignment.BottomCenter) {
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)).background(p.tarjeta)
-            .clickable(enabled = false) {}.imePadding().padding(18.dp).verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp), content = contenido)
+    val ver = remember { MutableTransitionState(false).apply { targetState = true } }
+    var velo by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { velo = true }
+    val fondo by animateFloatAsState(if (velo) .5f else 0f, tween(220), label = "velo")
+    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = fondo)).clickable(remember { MutableInteractionSource() }, null) { cerrar() },
+        contentAlignment = Alignment.BottomCenter) {
+        AnimatedVisibility(ver, enter = slideInVertically(tween(300)) { it } + fadeIn(tween(200))) {
+            Column(Modifier.fillMaxWidth().shadow(20.dp, RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp))
+                .clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)).background(p.tarjeta)
+                .clickable(enabled = false) {}.imePadding().padding(18.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp), content = contenido)
+        }
     }
 }
 
@@ -806,15 +1135,17 @@ fun Tarjeta(p: Paleta, modifier: Modifier = Modifier, contenido: @Composable () 
 fun Redondo(icono: Int, fondo: Color, tinte: Color, tam: Dp, degradado: Color? = null, accion: () -> Unit) {
     val hf = LocalHapticFeedback.current
     val bg = if (degradado != null) Modifier.background(Brush.linearGradient(listOf(fondo, degradado))) else Modifier.background(fondo)
-    Box(Modifier.size(tam).shadow(if (degradado != null) 10.dp else 6.dp, CircleShape).clip(CircleShape).then(bg)
-        .clickable { hf.performHapticFeedback(HapticFeedbackType.TextHandleMove); accion() }, contentAlignment = Alignment.Center) {
+    val pr = rememberPresion()
+    Box(Modifier.size(tam).escala(pr).shadow(if (degradado != null) 10.dp else 6.dp, CircleShape).clip(CircleShape).then(bg)
+        .toque(pr) { hf.performHapticFeedback(HapticFeedbackType.TextHandleMove); accion() }, contentAlignment = Alignment.Center) {
         Icon(painterResource(icono), null, tint = tinte, modifier = Modifier.size(tam * 0.42f))
     }
 }
 
 @Composable
 fun Circulo(p: Paleta, icono: Int, texto: String, accion: () -> Unit) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(62.dp).clickable { accion() }) {
+    val pr = rememberPresion()
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(62.dp).escala(pr).toque(pr) { accion() }) {
         Box(Modifier.size(56.dp).shadow(4.dp, CircleShape).clip(CircleShape).background(p.boton), contentAlignment = Alignment.Center) {
             Icon(painterResource(icono), null, tint = p.texto, modifier = Modifier.size(24.dp))
         }
@@ -832,7 +1163,9 @@ fun Cuadradito(icono: Int, color: Color) {
 
 @Composable
 fun Boton(texto: String, fondo: Color, color: Color, modifier: Modifier, icono: Int? = null, accion: () -> Unit) {
-    Row(modifier.shadow(5.dp, R18).clip(R18).background(fondo).clickable { accion() },
+    val pr = rememberPresion()
+    val hf = LocalHapticFeedback.current
+    Row(modifier.escala(pr).shadow(5.dp, R18).clip(R18).background(fondo).toque(pr) { hf.performHapticFeedback(HapticFeedbackType.TextHandleMove); accion() },
         horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
         if (icono != null) { Icon(painterResource(icono), null, tint = color, modifier = Modifier.size(20.dp)); Spacer(Modifier.width(8.dp)) }
         Text(texto, color = color, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
@@ -846,8 +1179,9 @@ fun Titulo(p: Paleta, t: String) = Text(t, color = p.suave, fontSize = 12.sp, fo
 fun Permiso(p: Paleta, t: String, sub: String, ok: Boolean, accion: () -> Unit) {
     Tarjeta(p, Modifier.fillMaxWidth().clickable(enabled = !ok) { accion() }) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(28.dp).clip(CircleShape).background(if (ok) Verde else Ambar.copy(alpha = .2f)), contentAlignment = Alignment.Center) {
-                Text(if (ok) "✓" else "!", color = if (ok) Color.White else Ambar, fontWeight = FontWeight.Bold)
+            Box(Modifier.size(30.dp).clip(CircleShape).background(if (ok) Verde else Ambar.copy(alpha = .2f)), contentAlignment = Alignment.Center) {
+                Icon(painterResource(if (ok) R.drawable.ic_check else R.drawable.ic_alert), null,
+                    tint = if (ok) Color.White else Ambar, modifier = Modifier.size(18.dp))
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -877,28 +1211,34 @@ fun Interruptor(p: Paleta, t: String, sub: String, v: Boolean, cambiar: (Boolean
 fun Pildora(p: Paleta, t: String, activo: Boolean, modifier: Modifier, accion: () -> Unit) {
     val bg = if (activo) Modifier.shadow(6.dp, RoundedCornerShape(23.dp)).background(Brush.linearGradient(listOf(p.acento, p.acento2)), RoundedCornerShape(23.dp))
         else Modifier.background(p.boton, RoundedCornerShape(23.dp))
-    Box(modifier.height(46.dp).then(bg).clip(RoundedCornerShape(23.dp)).clickable { accion() }, contentAlignment = Alignment.Center) {
+    val pr = rememberPresion()
+    Box(modifier.height(46.dp).escala(pr).then(bg).clip(RoundedCornerShape(23.dp)).toque(pr) { accion() }, contentAlignment = Alignment.Center) {
         Text(t, color = if (activo) Color.White else p.texto, fontWeight = FontWeight.SemiBold)
     }
 }
 
 @Composable
 fun Opcion(p: Paleta, t: String, accion: () -> Unit) {
-    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.boton).clickable { accion() }.padding(16.dp)) {
+    val pr = rememberPresion()
+    Box(Modifier.fillMaxWidth().escala(pr).clip(RoundedCornerShape(14.dp)).background(p.boton).toque(pr) { accion() }.padding(16.dp)) {
         Text(t, color = p.texto, fontSize = 16.sp)
     }
 }
 
 @Composable
-fun Confirmar(p: Paleta, texto: String, si: String, no: () -> Unit, ok: () -> Unit) {
-    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .5f)).clickable { no() }, contentAlignment = Alignment.Center) {
-        Column(Modifier.padding(28.dp).clip(R24).background(p.tarjeta).clickable(enabled = false) {}.padding(20.dp)) {
+fun Confirmar(p: Paleta, texto: String, si: String, no: () -> Unit, colorSi: Color = Rojo, ok: () -> Unit) {
+    val ver = remember { MutableTransitionState(false).apply { targetState = true } }
+    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .5f)).clickable(remember { MutableInteractionSource() }, null) { no() },
+        contentAlignment = Alignment.Center) {
+        AnimatedVisibility(ver, enter = fadeIn(tween(180)) + androidx.compose.animation.scaleIn(tween(220), initialScale = .92f)) {
+        Column(Modifier.padding(28.dp).shadow(20.dp, R24).clip(R24).background(p.tarjeta).clickable(enabled = false) {}.padding(20.dp)) {
             Text(texto, color = p.texto, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(18.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Boton("Cancelar", p.boton, p.texto, Modifier.weight(1f).height(48.dp), accion = no)
-                Boton(si, Rojo, Color.White, Modifier.weight(1f).height(48.dp), accion = ok)
+                Boton(si, colorSi, Color.White, Modifier.weight(1f).height(48.dp), accion = ok)
             }
+        }
         }
     }
 }
