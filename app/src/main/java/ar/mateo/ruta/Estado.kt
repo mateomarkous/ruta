@@ -52,6 +52,8 @@ object Ruta {
     val enDividida = MutableStateFlow(false)
     /** Pedido al servicio Divisor de acomodar la línea (se cambia el número para pedir). */
     val ajustar = MutableStateFlow(0L)
+    /** El Divisor ya acomodó la línea en esta pantalla dividida (para no volver a pedirlo ni pelear con Mateo). */
+    @Volatile var acomodado = false
     /** Mensaje al que hay que responder dictando apenas se abra la ventana de mensajes. */
     val responderA = MutableStateFlow<String?>(null)
     /** Para no volver a abrir Waze solo cuando Ruta vuelve de algo propio (permisos, dictado, contactos). */
@@ -166,7 +168,7 @@ object Ruta {
     private fun lanzarMapa(c: Context, i: Intent) {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         // Si ya estamos en pantalla dividida, Waze ya está al lado: solo se lo trae. Si no, se arma la pantalla dividida.
-        if (dividida(c) && !enDividida.value) i.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
+        if (dividida(c) && !enDividida.value) { i.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT); acomodado = false }
         manejando.value = true
         mapaAbierto = true
         runCatching { c.startActivity(i) }
@@ -242,7 +244,7 @@ object Ruta {
     }
 
     /** Termina el viaje: saca la barra flotante y el lector de notificaciones se desconecta (no gasta batería). */
-    fun terminar(c: Context) { guardarAuto(c); manejando.value = false; mensajes.value = emptyList(); nuevo.value = null; mapaAbierto = false; llegada.value = null }
+    fun terminar(c: Context) { guardarAuto(c); manejando.value = false; acomodado = false; mensajes.value = emptyList(); nuevo.value = null; mapaAbierto = false; llegada.value = null }
 
     /** Responde un mensaje desde su notificación (como Android Auto). */
     fun responder(c: Context, m: Mensaje, texto: String): Boolean {

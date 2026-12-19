@@ -126,7 +126,7 @@ class MainActivity : ComponentActivity() {
         // Cuando se arma la pantalla dividida, se le pide al Divisor que deje Waze al 75%
         addOnMultiWindowModeChangedListener { info ->
             Ruta.enDividida.value = info.isInMultiWindowMode
-            if (info.isInMultiWindowMode && Ruta.dividida(this)) Ruta.ajustar.value = SystemClock.elapsedRealtime()
+            if (info.isInMultiWindowMode && Ruta.dividida(this)) { Ruta.acomodado = false; Ruta.ajustar.value = SystemClock.elapsedRealtime() }
         }
         setContent { App(refresco.intValue) }
     }
@@ -139,6 +139,9 @@ class MainActivity : ComponentActivity() {
         // Vuelve a conectar el lector de música/llamadas/mensajes (al terminar el viaje se desconecta solo)
         if (Ruta.tieneNotif(this)) runCatching { android.service.notification.NotificationListenerService.requestRebind(Ruta.escucha(this)) }
         refresco.intValue++ // vuelve a mirar los permisos al volver de Ajustes
+        // Al armarse la pantalla dividida Ruta se vuelve a crear y puede perderse el aviso de arriba
+        // (pasa en el auto: el celu estaba bloqueado y Waze tardó). Si todavía no se acomodó, se pide de nuevo.
+        if (isInMultiWindowMode && Ruta.dividida(this) && !Ruta.acomodado) Ruta.ajustar.value = SystemClock.elapsedRealtime()
         autoMapa()
     }
 
@@ -156,7 +159,18 @@ class MainActivity : ComponentActivity() {
         window.decorView.postDelayed({
             if (Ruta.enApp.value && !isInMultiWindowMode && !Ruta.pausaAuto && !isFinishing) {
                 Ruta.ultimoAuto = SystemClock.elapsedRealtime()
-                Ruta.abrirMapa(this)
+                val km = getSystemService(android.app.KeyguardManager::class.java)
+                if (km != null && km.isKeyguardLocked) {
+                    // Celu bloqueado (al subir al auto): Waze no se puede abrir encima del bloqueo.
+                    // Se pide desbloquear y recién ahí se abre al lado, para que quede en pantalla dividida.
+                    runCatching {
+                        km.requestDismissKeyguard(this, object : android.app.KeyguardManager.KeyguardDismissCallback() {
+                            override fun onDismissSucceeded() {
+                                if (!isFinishing && !isInMultiWindowMode) Ruta.abrirMapa(this@MainActivity)
+                            }
+                        })
+                    }.onFailure { Ruta.abrirMapa(this) }
+                } else Ruta.abrirMapa(this)
             }
         }, 700)
     }

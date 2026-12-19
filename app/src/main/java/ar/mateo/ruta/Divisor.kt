@@ -2,11 +2,14 @@ package ar.mateo.ruta
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.KeyguardManager
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -38,10 +41,12 @@ class Divisor : AccessibilityService() {
             Ruta.ajustar.collect { t ->
                 if (t > 0 && t != ultimoPedido) {
                     ultimoPedido = t
-                    val ahora = android.os.SystemClock.elapsedRealtime()
+                    val ahora = SystemClock.elapsedRealtime()
+                    if (ahora - t > 120_000) return@collect // pedido viejo (de antes de que el servicio se conectara)
                     if (ahora - ultimaVez < 20_000) return@collect // ya se acomodó hace poco: no insistir
                     main.removeCallbacksAndMessages(null)
-                    main.postDelayed({ empezar(0) }, 1_200) // espera a que termine la animación de la pantalla dividida
+                    limite = ahora + 180_000; hastaDividir = 0L; previa = -1
+                    main.postDelayed({ empezar() }, 1_200) // espera a que termine la animación de la pantalla dividida
                 }
             }
         }
@@ -83,15 +88,38 @@ class Divisor : AccessibilityService() {
         return if (m.rutaAbajo) m.arriba + m.alto * p / 100 else m.arriba + m.alto * (100 - p) / 100
     }
 
+    /** Hasta cuándo se espera en total (celu bloqueado incluido) y hasta cuándo, ya desbloqueado, a que se arme la pantalla dividida. */
+    private var limite = 0L
+    private var hastaDividir = 0L
+    /** Dónde estaba la línea en la medida anterior (-1 = no se midió), para esperar a que quede quieta. */
+    private var previa = -1
+
+    private fun bloqueado(): Boolean {
+        val km = getSystemService(KeyguardManager::class.java)
+        val pm = getSystemService(PowerManager::class.java)
+        return km?.isKeyguardLocked == true || pm?.isInteractive == false
+    }
+
     /**
-     * Como mucho dos intentos y nunca pelea con Mateo:
+     * Espera con paciencia a que todo esté listo (en el auto el celu suele estar bloqueado y Waze tarda en abrir)
+     * y recién ahí acomoda la línea. Solo corre después de que Ruta lo pide y como mucho 3 minutos.
+     * Como mucho dos intentos de arrastre y nunca pelea con Mateo:
      * si después del primer arrastre la línea se movió (aunque no quede exacta), se deja así.
      * Solo reintenta si el gesto no movió nada.
      */
-    private fun empezar(n: Int) {
-        if (!Ruta.manejando.value || !Ruta.auto75(this)) return
-        val m = medir() ?: run { if (n < 3) main.postDelayed({ empezar(n + 1) }, 700); return }
-        ultimaVez = android.os.SystemClock.elapsedRealtime()
+    private fun empezar() {
+        if (!Ruta.manejando.value || !Ruta.auto75(this) || Ruta.acomodado) return
+        val ahora = SystemClock.elapsedRealtime()
+        if (ahora > limite) return
+        // Celu bloqueado o con la pantalla apagada: no se puede tocar la línea; se espera a que lo desbloquee
+        if (bloqueado()) { hastaDividir = 0L; previa = -1; main.postDelayed({ empezar() }, 1_000); return }
+        if (hastaDividir == 0L) hastaDividir = ahora + 20_000
+        val m = medir() ?: run { previa = -1; if (ahora < hastaDividir) main.postDelayed({ empezar() }, 700); return }
+        // La línea tiene que estar quieta (terminó la animación y Waze terminó de abrir) antes de moverla
+        if (previa < 0 || abs(m.linea - previa) > m.alto * 0.01) { previa = m.linea; main.postDelayed({ empezar() }, 500); return }
+        previa = -1
+        ultimaVez = ahora
+        Ruta.acomodado = true
         intentar(m, 0)
     }
 
