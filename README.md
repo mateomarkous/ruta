@@ -4,4 +4,6 @@ App para manejar con el celu en vertical (tipo Android Auto): abre Waze o Google
 
 Desde V3.2: órdenes por voz (micrófono), botón Audio que abre el chat de WhatsApp, «Avisar que llego» eligiendo a quién, «Dónde estacioné» y tema automático según el sol.
 
+V3.3: Waze se acomoda al 75% también cuando Ruta se abre sola en el auto (si el celu está bloqueado, Ruta pide desbloquearlo, abre Waze al lado y espera a que esté listo).
+
 Descargar el APK: https://github.com/mateomarkous/ruta/releases/latest/download/Ruta.apk
