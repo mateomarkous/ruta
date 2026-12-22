@@ -236,7 +236,8 @@ class Escucha : NotificationListenerService() {
             sacarAviso(); Ruta.responderA.value = m.clave; Ruta.abrirMensajes.value = true; Ruta.volver(this)
         })
         caja.addView(boton(R.drawable.ic_close, 0xFF2A2F3B.toInt(), 40) { sacarAviso() })
-        val ancho = resources.displayMetrics.widthPixels - dp(24)
+        // Con el celu horizontal no se estira de punta a punta
+        val ancho = minOf(resources.displayMetrics.widthPixels - dp(24), dp(560))
         runCatching { wm.addView(caja, lp(ancho, dp(40))) }.onSuccess { aviso = caja }
         main.postDelayed(sacarAvisoLuego, 12_000)
     }
@@ -253,6 +254,13 @@ class Escucha : NotificationListenerService() {
             ex.getInt(Notification.EXTRA_CALL_TYPE) == 1 // CALL_TYPE_INCOMING
         else n.notification.fullScreenIntent != null || (n.notification.actions?.size ?: 0) >= 2 && !n.isOngoing
         Ruta.llamada.value = Llamada(nombre, entrante)
+    }
+
+    /** Al girar el celu, la barra y el cartel de llamada se vuelven a poner para que entren en la pantalla. */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (barra == null && tarjeta == null) return
+        main.post { sacar(); pintar(Ruta.manejando.value, Ruta.enApp.value, Ruta.llamada.value) }
     }
 
     // ---------------- Barra flotante ----------------
@@ -367,7 +375,7 @@ class Escucha : NotificationListenerService() {
             fila.addView(boton(R.drawable.ic_call, 0xFF30A46C.toInt(), 72) { Ruta.atender(this) })
         }
         caja.addView(fila)
-        val ancho = resources.displayMetrics.widthPixels - dp(32)
+        val ancho = minOf(resources.displayMetrics.widthPixels - dp(32), dp(520))
         runCatching { wm.addView(caja, lp(ancho, dp(70))) }.onSuccess { tarjeta = caja }
     }
 }

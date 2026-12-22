@@ -65,6 +65,8 @@ object Ruta {
     @Volatile var mapaAbierto = false
     /** Pedido de escuchar una orden por voz (se cambia el número para pedir; 0 = nada). */
     val pedirOrden = MutableStateFlow(0L)
+    /** Si el celu estaba horizontal la última vez que se armó la pantalla (para notar cuando se gira). */
+    @Volatile var estabaHorizontal: Boolean? = null
 
     val APPS_MUSICA = listOf(
         "com.spotify.music" to "Spotify",
@@ -91,6 +93,11 @@ object Ruta {
     fun setPorcentaje(c: Context, v: Int) = prefs(c).edit().putInt("porc", v).apply()
     fun wazeSolo(c: Context) = prefs(c).getBoolean("wazeSolo", true)
     fun setWazeSolo(c: Context, v: Boolean) = prefs(c).edit().putBoolean("wazeSolo", v).apply()
+    /** Girar con el celu: horizontal si el celu está horizontal. Apagado = siempre vertical, como antes. */
+    fun girar(c: Context) = prefs(c).getBoolean("girar", true)
+    fun setGirar(c: Context, v: Boolean) = prefs(c).edit().putBoolean("girar", v).apply()
+    fun orientacion(c: Context) = if (girar(c)) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     fun leerVoz(c: Context) = prefs(c).getBoolean("voz", true)
     fun setLeerVoz(c: Context, v: Boolean) = prefs(c).edit().putBoolean("voz", v).apply()
 

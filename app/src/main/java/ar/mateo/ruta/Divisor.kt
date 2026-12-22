@@ -22,8 +22,9 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
- * Deja Waze al tamaño elegido (75% por defecto) en la pantalla dividida vertical.
- * Hace lo mismo que Mateo con el dedo: arrastra la línea divisoria (horizontal) hasta su lugar.
+ * Deja Waze al tamaño elegido (75% por defecto) en la pantalla dividida.
+ * Hace lo mismo que Mateo con el dedo: arrastra la línea divisoria hasta su lugar.
+ * Celu vertical: una app arriba de la otra (línea horizontal). Celu horizontal: una al lado de la otra (línea vertical).
  * Solo actúa cuando Ruta lo pide (al formarse la pantalla dividida con un viaje en curso).
  * No lee lo que se escribe ni guarda nada.
  */
@@ -59,7 +60,11 @@ class Divisor : AccessibilityService() {
     private var ultimaVez = 0L
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    private class Medida(val linea: Int, val rutaAbajo: Boolean, val arriba: Int, val abajo: Int) {
+    /**
+     * [lado] = true cuando el celu está horizontal y las apps quedan una al lado de la otra:
+     * ahí «arriba/abajo» son izquierda/derecha, [alto] es el ancho útil y [linea] una x.
+     */
+    private class Medida(val linea: Int, val rutaAbajo: Boolean, val arriba: Int, val abajo: Int, val lado: Boolean = false) {
         val alto get() = abajo - arriba
     }
 
@@ -73,13 +78,24 @@ class Divisor : AccessibilityService() {
         val o = Rect(); otra.getBoundsInScreen(o)
         if (r.height() <= 0 || o.height() <= 0) return null
         val rutaAbajo = r.top > o.top
+        val divisor = ws.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER }
         // si alguna ocupa casi todo el alto, no es pantalla dividida vertical
         val arriba = minOf(r.top, o.top); val abajo = maxOf(r.bottom, o.bottom)
-        if (r.height() > (abajo - arriba) * 0.9 || o.height() > (abajo - arriba) * 0.9) return null
-        val divisor = ws.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER }
+        if (r.height() > (abajo - arriba) * 0.9 || o.height() > (abajo - arriba) * 0.9) return medirAlCostado(r, o, divisor)
         val linea = if (divisor != null) Rect().also { divisor.getBoundsInScreen(it) }.centerY()
             else if (rutaAbajo) (o.bottom + r.top) / 2 else (r.bottom + o.top) / 2
         return Medida(linea, rutaAbajo, arriba, abajo)
+    }
+
+    /** Celu horizontal: las dos apps una al lado de la otra. Null si tampoco es así. */
+    private fun medirAlCostado(r: Rect, o: Rect, divisor: AccessibilityWindowInfo?): Medida? {
+        if (r.width() <= 0 || o.width() <= 0) return null
+        val rutaDerecha = r.left > o.left
+        val izq = minOf(r.left, o.left); val der = maxOf(r.right, o.right)
+        if (r.width() > (der - izq) * 0.9 || o.width() > (der - izq) * 0.9) return null
+        val linea = if (divisor != null) Rect().also { divisor.getBoundsInScreen(it) }.centerX()
+            else if (rutaDerecha) (o.right + r.left) / 2 else (r.right + o.left) / 2
+        return Medida(linea, rutaDerecha, izq, der, lado = true)
     }
 
     private fun objetivo(m: Medida): Int {
@@ -126,7 +142,7 @@ class Divisor : AccessibilityService() {
     private fun intentar(m: Medida, intento: Int) {
         val destino = objetivo(m)
         if (abs(m.linea - destino) < m.alto * 0.04) return // ya está bien
-        arrastrar(m.linea, destino, quieto = if (intento == 0) 120L else 450L) {
+        arrastrar(m.linea, destino, m.lado, quieto = if (intento == 0) 120L else 450L) {
             main.postDelayed({
                 val d = medir() ?: return@postDelayed
                 val seMovio = abs(d.linea - m.linea) > m.alto * 0.02
@@ -135,11 +151,23 @@ class Divisor : AccessibilityService() {
         }
     }
 
-    /** Apoya el dedo sobre la línea un instante y la lleva suave hasta su lugar. */
-    private fun arrastrar(y0: Int, y1: Int, quieto: Long, listo: () -> Unit) {
-        val x = pantalla().width() / 2f
-        val a = GestureDescription.StrokeDescription(Path().apply { moveTo(x, y0.toFloat()); lineTo(x, y0 + 1f) }, 0, quieto, true)
-        val b = a.continueStroke(Path().apply { moveTo(x, y0 + 1f); lineTo(x, y1.toFloat()) }, 0, 750, false)
+    /**
+     * Apoya el dedo sobre la línea un instante y la lleva suave hasta su lugar.
+     * Celu vertical: se mueve en y por el medio de la pantalla. Celu horizontal ([lado]): se mueve en x.
+     */
+    private fun arrastrar(y0: Int, y1: Int, lado: Boolean, quieto: Long, listo: () -> Unit) {
+        val px = pantalla()
+        val a: GestureDescription.StrokeDescription
+        val b: GestureDescription.StrokeDescription
+        if (lado) {
+            val y = px.height() / 2f
+            a = GestureDescription.StrokeDescription(Path().apply { moveTo(y0.toFloat(), y); lineTo(y0 + 1f, y) }, 0, quieto, true)
+            b = a.continueStroke(Path().apply { moveTo(y0 + 1f, y); lineTo(y1.toFloat(), y) }, 0, 750, false)
+        } else {
+            val x = px.width() / 2f
+            a = GestureDescription.StrokeDescription(Path().apply { moveTo(x, y0.toFloat()); lineTo(x, y0 + 1f) }, 0, quieto, true)
+            b = a.continueStroke(Path().apply { moveTo(x, y0 + 1f); lineTo(x, y1.toFloat()) }, 0, 750, false)
+        }
         dispatchGesture(GestureDescription.Builder().addStroke(a).build(), object : AccessibilityService.GestureResultCallback() {
             override fun onCompleted(d: GestureDescription?) {
                 dispatchGesture(GestureDescription.Builder().addStroke(b).build(), fin(listo), main)

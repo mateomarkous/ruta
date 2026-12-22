@@ -48,6 +48,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,6 +62,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -122,7 +124,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Gira con el celu (vista horizontal) o queda siempre vertical, según Ajustes
+        requestedOrientation = Ruta.orientacion(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Si se giró el celu con la pantalla dividida, el Divisor vuelve a dejar el mapa al tamaño elegido
+        // (en horizontal Waze queda al costado). Lo pide onResume, una sola vez, como al armarse la pantalla dividida.
+        val horizontal = esHorizontal(this)
+        if (Ruta.estabaHorizontal != null && Ruta.estabaHorizontal != horizontal && isInMultiWindowMode) Ruta.acomodado = false
+        Ruta.estabaHorizontal = horizontal
         // Cuando se arma la pantalla dividida, se le pide al Divisor que deje Waze al 75%
         addOnMultiWindowModeChangedListener { info ->
             Ruta.enDividida.value = info.isInMultiWindowMode
@@ -145,7 +154,11 @@ class MainActivity : ComponentActivity() {
         autoMapa()
     }
 
-    override fun onPause() { super.onPause(); Ruta.enApp.value = false }
+    override fun onPause() {
+        super.onPause()
+        // Al girar el celu Ruta se vuelve a armar: no cuenta como salir (no aparece la barra ni se reabre Waze)
+        if (isChangingConfigurations) Ruta.saltearAuto = true else Ruta.enApp.value = false
+    }
 
     /**
      * Abre Waze solo: al empezar el viaje, y (con pantalla dividida) cada vez que Ruta vuelve a ocupar toda la pantalla,
@@ -176,6 +189,20 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/** El celu está horizontal (mira cómo está girada la pantalla, no el tamaño de la ventana de Ruta). */
+@Suppress("DEPRECATION")
+fun esHorizontal(c: android.content.Context): Boolean {
+    val r = runCatching { c.getSystemService(WindowManager::class.java).defaultDisplay.rotation }.getOrDefault(android.view.Surface.ROTATION_0)
+    return r == android.view.Surface.ROTATION_90 || r == android.view.Surface.ROTATION_270
+}
+
+@Composable
+fun celuHorizontal(): Boolean {
+    val c = LocalContext.current
+    val conf = LocalConfiguration.current
+    return remember(conf) { esHorizontal(c) }
+}
+
 /** A quién se le avisa que llegás: alguien que te escribió en el viaje, un favorito o un contacto elegido. */
 data class Destinatario(val nombre: String, val mensaje: Mensaje? = null, val contacto: Contacto? = null)
 
@@ -187,7 +214,7 @@ fun App(refresco: Int) {
     val dia = remember(ahora.time / 60_000) { Ruta.estacionado(c)?.let { Sol.esDeDia(it.lat, it.lng) } ?: Sol.esDeDia() }
     val claro = modo == "claro" || (modo == "auto" && dia)
     val p = when { claro -> Claro; !dia -> Noche; else -> Oscuro }
-    var ajustes by remember { mutableStateOf(false) }
+    var ajustes by rememberSaveable { mutableStateOf(false) }
     val llamada by Ruta.llamada.collectAsState()
     DisposableEffect(ajustes) { Ruta.pausaAuto = ajustes; onDispose { Ruta.pausaAuto = false } }
     // Las barras del celu (hora y botones de abajo) con el mismo fondo que Ruta
@@ -377,7 +404,7 @@ fun Inicio(p: Paleta, refresco: Int, abrirAjustes: () -> Unit) {
     val c = LocalContext.current
     val faltan = remember(refresco) { !Ruta.tieneNotif(c) || !Ruta.tieneSuperponer(c) || !Ruta.tieneLlamadas(c) ||
         (Ruta.dividida(c) && Ruta.auto75(c) && !Ruta.tieneAccesibilidad(c)) }
-    var verMensajes by remember { mutableStateOf(false) }
+    var verMensajes by rememberSaveable { mutableStateOf(false) }
     val pedido by Ruta.abrirMensajes.collectAsState()
     LaunchedEffect(pedido) { if (pedido) { verMensajes = true; Ruta.abrirMensajes.value = false } }
     DisposableEffect(verMensajes) { if (verMensajes) Ruta.pausaAuto = true; onDispose { Ruta.pausaAuto = false } }
@@ -388,9 +415,13 @@ fun Inicio(p: Paleta, refresco: Int, abrirAjustes: () -> Unit) {
         if (Ruta.dividida(c) && !Ruta.enDividida.value && Ruta.wazeSolo(c) && Ruta.manejando.value) Ruta.abrirMapa(c)
     }
 
+    val horizontal = celuHorizontal()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val alto = maxHeight
         when {
+            // Celu horizontal: columna al costado de Waze (pantalla dividida) o tablero en dos columnas (pantalla completa)
+            horizontal && alto >= 260.dp && maxWidth < 520.dp -> Columna(p, abrirAjustes, { verMensajes = true }, terminar)
+            horizontal && alto >= 260.dp -> Panel(p, faltan, abrirAjustes, { verMensajes = true }, terminar)
             alto < 330.dp -> Compacto(p, { verMensajes = true }, terminar)
             alto < 620.dp -> Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 BarraChica(p, abrirAjustes, { verMensajes = true }, terminar)
@@ -400,16 +431,7 @@ fun Inicio(p: Paleta, refresco: Int, abrirAjustes: () -> Unit) {
             }
             else -> Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Encabezado(p, abrirAjustes) { verMensajes = true }
-                if (faltan) Tarjeta(p, Modifier.fillMaxWidth().clickable { abrirAjustes() }) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Cuadradito(R.drawable.ic_gear, Ambar)
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("Faltan permisos", color = p.texto, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                            Text("Tocá acá para darlos (una sola vez)", color = p.suave, fontSize = 13.sp)
-                        }
-                    }
-                }
+                if (faltan) FaltanPermisos(p, abrirAjustes)
                 Mapa(p)
                 Destinos(p, abrirAjustes)
                 Musica(p, Modifier.weight(1f), fuentes = true)
@@ -421,6 +443,100 @@ fun Inicio(p: Paleta, refresco: Int, abrirAjustes: () -> Unit) {
         AnimatedVisibility(verMensajes, enter = slideInVertically(tween(280)) { it / 8 } + fadeIn(tween(220)),
             exit = slideOutVertically(tween(200)) { it / 8 } + fadeOut(tween(180))) {
             Mensajes(p, cerrarMensajes) { verMensajes = false }
+        }
+    }
+}
+
+@Composable
+fun FaltanPermisos(p: Paleta, abrirAjustes: () -> Unit) {
+    Tarjeta(p, Modifier.fillMaxWidth().clickable { abrirAjustes() }) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Cuadradito(R.drawable.ic_gear, Ambar)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Faltan permisos", color = p.texto, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                Text("Tocá acá para darlos (una sola vez)", color = p.suave, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+/**
+ * Celu horizontal y pantalla completa: tablero en dos columnas.
+ * Izquierda: hora, llegada, mapa, destinos y Terminar. Derecha: música grande y llamadas.
+ */
+@Composable
+fun Panel(p: Paleta, faltan: Boolean, abrirAjustes: () -> Unit, abrirMensajes: () -> Unit, terminar: () -> Unit) {
+    Row(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+        Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Encabezado(p, abrirAjustes, abrirMensajes)
+            if (faltan) FaltanPermisos(p, abrirAjustes)
+            Mapa(p, horizontal = true)
+            Destinos(p, abrirAjustes)
+            Boton("Terminar viaje", p.tarjeta, Rojo, Modifier.fillMaxWidth().height(54.dp), icono = R.drawable.ic_flag) { terminar() }
+        }
+        Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Musica(p, Modifier.weight(1f), fuentes = true)
+            Llamadas(p)
+        }
+    }
+}
+
+/**
+ * Celu horizontal con pantalla dividida: Waze grande al costado y Ruta en una columna angosta.
+ * De arriba a abajo: hora, llegada, música, favoritos y los botones del viaje.
+ */
+@Composable
+fun Columna(p: Paleta, abrirAjustes: () -> Unit, abrirMensajes: () -> Unit, terminar: () -> Unit) {
+    val c = LocalContext.current
+    val t by Ruta.tema.collectAsState()
+    val favs = remember { Ruta.favoritos(c) }
+    var verDestinos by remember { mutableStateOf(false) }
+    val ahora = reloj()
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val b = if (maxWidth < 240.dp) 42.dp else 46.dp
+        val bajo = maxHeight < 340.dp
+        Column(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(SimpleDateFormat("HH:mm", Locale("es", "AR")).format(ahora), color = p.texto, fontSize = 28.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f))
+                Redondo(R.drawable.ic_gear, p.tarjeta, p.suave, 38.dp) { abrirAjustes() }
+            }
+            if (!bajo) Llegada(p)
+            // Música: ocupa todo lo que sobra
+            Column(Modifier.fillMaxWidth().weight(1f).shadow(8.dp, R24, ambientColor = Color.Black.copy(alpha = .25f)).clip(R24)
+                .background(p.tarjeta).border(1.dp, p.borde, R24).padding(12.dp), verticalArrangement = Arrangement.SpaceEvenly) {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { t?.app?.let { Ruta.abrirApp(c, it) } ?: Ruta.abrirMusica(c) }) {
+                    Tapa(p, t, 44.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(t?.titulo?.ifBlank { null } ?: "Nada sonando", color = p.texto, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(t?.artista.orEmpty(), color = p.suave, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Progreso(p, t, mostrarTiempos = false)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                    Redondo(R.drawable.ic_prev, p.boton, p.texto, b - 4.dp) { Ruta.anterior() }
+                    Redondo(if (t?.sonando == true) R.drawable.ic_pause else R.drawable.ic_play, p.acento, Color.White, b + 8.dp, degradado = p.acento2) { Ruta.playPausa(c) }
+                    Redondo(R.drawable.ic_next, p.boton, p.texto, b - 4.dp) { Ruta.siguiente() }
+                }
+            }
+            if (verDestinos) Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { Destinos(p, null, alTocar = { verDestinos = false }) }
+                Spacer(Modifier.width(6.dp))
+                Redondo(R.drawable.ic_close, p.boton, p.suave, 40.dp) { verDestinos = false }
+            } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                favs.take(2).forEach { f -> Inicial(f.nombre, b) { Ruta.llamar(c, f.numero) } }
+                Redondo(R.drawable.ic_dial, p.boton, p.texto, b) { Ruta.teclado(c) }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                Redondo(R.drawable.ic_mic, p.acento, Color.White, b + 4.dp, degradado = p.acento2) { escucharOrden() }
+                BotonMensajes(p, b, abrirMensajes)
+                Redondo(R.drawable.ic_pin, if (verDestinos) p.acento else p.boton, if (verDestinos) Color.White else p.texto, b) { verDestinos = !verDestinos }
+                Redondo(R.drawable.ic_flag, p.boton, Rojo, b) { terminar() }
+            }
         }
     }
 }
@@ -630,8 +746,11 @@ fun Mensajes(p: Paleta, cerrar: () -> Unit, salir: () -> Unit) {
         abierto = null; dictado = ""
     }
 
-    Box(Modifier.fillMaxSize().background(p.fondo)) {
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(p.fondo)) {
+        // Columna angosta (celu horizontal al lado de Waze): los botones van uno abajo del otro
+        val angosto = maxWidth < 330.dp
+        Column(Modifier.align(Alignment.TopCenter).widthIn(max = 720.dp).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Mensajes", color = p.texto, fontSize = 28.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 Redondo(R.drawable.ic_close, p.tarjeta, p.suave, 46.dp) { cerrar() }
@@ -662,6 +781,14 @@ fun Mensajes(p: Paleta, cerrar: () -> Unit, salir: () -> Unit) {
                                 Boton("Dictar respuesta", p.acento, Color.White, Modifier.fillMaxWidth().height(54.dp), icono = R.drawable.ic_mic) { empezarDictado() }
                                 RespuestasRapidas.forEach { r -> Opcion(p, r) { enviar(m, r) } }
                             }
+                        } else if (angosto) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (m.responder != null) Boton("Responder", Verde, Color.White, Modifier.fillMaxWidth().height(48.dp), icono = R.drawable.ic_mic) {
+                                abierto = m; dictado = ""; empezarDictado()
+                            }
+                            if (m.abrir != null) Boton("Audio", p.boton, p.texto, Modifier.fillMaxWidth().height(48.dp), icono = R.drawable.ic_wave) {
+                                salir(); Ruta.abrirChat(c, m)
+                            }
+                            Boton("Leído", p.boton, p.texto, Modifier.fillMaxWidth().height(48.dp)) { Ruta.marcarLeido(m) }
                         } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (m.responder != null) Boton("Responder", Verde, Color.White, Modifier.weight(1.3f).height(50.dp), icono = R.drawable.ic_mic) {
                                 abierto = m; dictado = ""; empezarDictado()
@@ -705,12 +832,12 @@ fun Encabezado(p: Paleta, abrirAjustes: () -> Unit, abrirMensajes: () -> Unit) {
 }
 
 @Composable
-fun Mapa(p: Paleta) {
+fun Mapa(p: Paleta, horizontal: Boolean = false) {
     val c = LocalContext.current
     val principal = Ruta.mapa(c)
     val nombre = if (principal == Ruta.WAZE) "Waze" else "Google Maps"
     val otro = if (principal == Ruta.WAZE) Ruta.MAPS else Ruta.WAZE
-    val sub = if (Ruta.dividida(c)) "Arriba, al ${Ruta.porcentaje(c)}% de la pantalla" else "La barra de Ruta queda flotando"
+    val sub = if (Ruta.dividida(c)) "${if (horizontal) "Al costado" else "Arriba"}, al ${Ruta.porcentaje(c)}% de la pantalla" else "La barra de Ruta queda flotando"
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         val pr = rememberPresion()
         val pr2 = rememberPresion()
@@ -882,8 +1009,34 @@ fun iniciales(n: String) = n.split(" ").filter { it.isNotBlank() }.take(2).joinT
 @Composable
 fun PantallaLlamada(p: Paleta, l: Llamada) {
     val c = LocalContext.current
-    Box(Modifier.fillMaxSize().background(p.fondo.copy(alpha = .97f)).clickable(enabled = false) {}.padding(24.dp)) {
-        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+    val horizontal = celuHorizontal()
+    BoxWithConstraints(Modifier.fillMaxSize().background(p.fondo.copy(alpha = .97f)).clickable(enabled = false) {}.padding(24.dp)) {
+        if (horizontal && maxWidth > maxHeight) {
+            // Celu horizontal, pantalla completa: quién llama a la izquierda y los botones a la derecha
+            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(32.dp)) {
+                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Inicial(l.nombre, 80.dp)
+                    Spacer(Modifier.height(14.dp))
+                    Text(if (l.entrante) "Te está llamando" else "En llamada", color = p.suave, fontSize = 17.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Text(l.nombre, color = p.texto, fontSize = 32.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, maxLines = 2)
+                }
+                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(48.dp, Alignment.CenterHorizontally)) {
+                    BotonLlamada(p, R.drawable.ic_end, Rojo, "Cortar", 92.dp) { Ruta.cortar(c) }
+                    if (l.entrante) BotonLlamada(p, R.drawable.ic_call, Verde, "Atender", 92.dp) { Ruta.atender(c) }
+                }
+            }
+        } else if (horizontal) {
+            // Celu horizontal, columna angosta al lado de Waze: todo más chico y Atender arriba de Cortar
+            Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically)) {
+                Inicial(l.nombre, 56.dp)
+                Text(l.nombre, color = p.texto, fontSize = 22.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, maxLines = 2)
+                Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                    BotonLlamada(p, R.drawable.ic_end, Rojo, "Cortar", 70.dp) { Ruta.cortar(c) }
+                    if (l.entrante) BotonLlamada(p, R.drawable.ic_call, Verde, "Atender", 70.dp) { Ruta.atender(c) }
+                }
+            }
+        } else Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             Inicial(l.nombre, 88.dp)
             Spacer(Modifier.height(16.dp))
             Text(if (l.entrante) "Te está llamando" else "En llamada", color = p.suave, fontSize = 18.sp)
@@ -901,6 +1054,14 @@ fun PantallaLlamada(p: Paleta, l: Llamada) {
                 }
             }
         }
+    }
+}
+
+@Composable
+fun BotonLlamada(p: Paleta, icono: Int, color: Color, texto: String, tam: Dp, accion: () -> Unit) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Redondo(icono, color, Color.White, tam) { accion() }
+        Spacer(Modifier.height(8.dp)); Text(texto, color = p.suave, fontSize = 15.sp)
     }
 }
 
@@ -923,9 +1084,11 @@ fun Ajustes(p: Paleta, refresco: Int, modo: String, setModo: (String) -> Unit, c
     var bt by remember { mutableStateOf(Ruta.btNombre(c)) }
     var elegirBt by remember { mutableStateOf(false) }
     var recordar by remember { mutableStateOf(Ruta.recordarAuto(c)) }
+    var girar by remember { mutableStateOf(Ruta.girar(c)) }
     BackHandler { if (nuevoDestino) nuevoDestino = false else if (elegirBt) elegirBt = false else cerrar() }
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.fillMaxSize().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 720.dp).fillMaxWidth()
+        .verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Ajustes", color = p.texto, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
             Redondo(R.drawable.ic_close, p.tarjeta, p.suave, 48.dp) { cerrar() }
@@ -987,6 +1150,10 @@ fun Ajustes(p: Paleta, refresco: Int, modo: String, setModo: (String) -> Unit, c
         }
         Interruptor(p, "Abrir el mapa solo", "Al empezar el viaje y al volver de otra app (por ejemplo WhatsApp).", wazeSolo) {
             wazeSolo = it; Ruta.setWazeSolo(c, it)
+        }
+        Interruptor(p, "Girar con el celu", "Si ponés el celu horizontal, Ruta pasa a la vista horizontal. Apagado: siempre vertical.", girar) {
+            girar = it; Ruta.setGirar(c, it)
+            (c as? android.app.Activity)?.requestedOrientation = Ruta.orientacion(c)
         }
 
         Titulo(p, "DESTINOS RÁPIDOS")
@@ -1117,7 +1284,7 @@ fun Hoja(p: Paleta, cerrar: () -> Unit, contenido: @Composable ColumnScope.() ->
     Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = fondo)).clickable(remember { MutableInteractionSource() }, null) { cerrar() },
         contentAlignment = Alignment.BottomCenter) {
         AnimatedVisibility(ver, enter = slideInVertically(tween(300)) { it } + fadeIn(tween(200))) {
-            Column(Modifier.fillMaxWidth().shadow(20.dp, RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp))
+            Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().shadow(20.dp, RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp))
                 .clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)).background(p.tarjeta)
                 .clickable(enabled = false) {}.imePadding().padding(18.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp), content = contenido)
@@ -1244,7 +1411,7 @@ fun Confirmar(p: Paleta, texto: String, si: String, no: () -> Unit, colorSi: Col
     Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .5f)).clickable(remember { MutableInteractionSource() }, null) { no() },
         contentAlignment = Alignment.Center) {
         AnimatedVisibility(ver, enter = fadeIn(tween(180)) + androidx.compose.animation.scaleIn(tween(220), initialScale = .92f)) {
-        Column(Modifier.padding(28.dp).shadow(20.dp, R24).clip(R24).background(p.tarjeta).clickable(enabled = false) {}.padding(20.dp)) {
+        Column(Modifier.padding(28.dp).widthIn(max = 520.dp).shadow(20.dp, R24).clip(R24).background(p.tarjeta).clickable(enabled = false) {}.padding(20.dp)) {
             Text(texto, color = p.texto, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(18.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
