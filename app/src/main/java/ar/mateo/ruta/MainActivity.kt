@@ -143,7 +143,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         Ruta.enApp.value = true
-        Ruta.manejando.value = true
+        // Empieza el viaje: si Ruta tiene el permiso, prende su Accesibilidad (fuera del viaje queda apagada y el banco no la ve)
+        Ruta.empezar(this)
         Ruta.enDividida.value = isInMultiWindowMode
         // Vuelve a conectar el lector de música/llamadas/mensajes (al terminar el viaje se desconecta solo)
         if (Ruta.tieneNotif(this)) runCatching { android.service.notification.NotificationListenerService.requestRebind(Ruta.escucha(this)) }
@@ -403,7 +404,7 @@ fun NoEntendi(p: Paleta, texto: String, cerrar: () -> Unit, otraVez: () -> Unit)
 fun Inicio(p: Paleta, refresco: Int, abrirAjustes: () -> Unit) {
     val c = LocalContext.current
     val faltan = remember(refresco) { !Ruta.tieneNotif(c) || !Ruta.tieneSuperponer(c) || !Ruta.tieneLlamadas(c) ||
-        (Ruta.dividida(c) && Ruta.auto75(c) && !Ruta.tieneAccesibilidad(c)) }
+        (Ruta.dividida(c) && Ruta.auto75(c) && !Ruta.tieneAccesibilidad(c) && !Ruta.puedeAccesibilidad(c)) }
     var verMensajes by rememberSaveable { mutableStateOf(false) }
     val pedido by Ruta.abrirMensajes.collectAsState()
     LaunchedEffect(pedido) { if (pedido) { verMensajes = true; Ruta.abrirMensajes.value = false } }
@@ -1105,9 +1106,14 @@ fun Ajustes(p: Paleta, refresco: Int, modo: String, setModo: (String) -> Unit, c
             Permiso(p, "Llamar y atender", "Para los favoritos y el botón Atender", Ruta.tieneLlamadas(c)) {
                 Ruta.saltearAuto = true; permisos.launch(arrayOf(Manifest.permission.CALL_PHONE, Manifest.permission.ANSWER_PHONE_CALLS))
             }
-            Permiso(p, "Waze al ${porc}% solo (Accesibilidad)", "En Accesibilidad › Apps instaladas › «Ruta: Waze al 75%» › prender", Ruta.tieneAccesibilidad(c)) {
+            val sola = Ruta.puedeAccesibilidad(c)
+            Permiso(p, "Waze al ${porc}% solo (Accesibilidad)",
+                if (sola) "Ruta la prende sola al empezar el viaje y la apaga al terminar"
+                else "En Accesibilidad › Apps instaladas › «Ruta: Waze al 75%» › prender",
+                sola || Ruta.tieneAccesibilidad(c)) {
                 Ruta.saltearAuto = true; c.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
+            AccesibilidadSola(p, sola)
             Permiso(p, "Contactos", "Para «Llamá a…», los audios y Avisar que llego por voz", Ruta.tienePerm(c, Manifest.permission.READ_CONTACTS)) {
                 Ruta.saltearAuto = true; permisos.launch(arrayOf(Manifest.permission.READ_CONTACTS))
             }
@@ -1354,6 +1360,42 @@ fun Boton(texto: String, fondo: Color, color: Color, modifier: Modifier, icono: 
 
 @Composable
 fun Titulo(p: Paleta, t: String) = Text(t, color = p.suave, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp, modifier = Modifier.padding(top = 10.dp, start = 4.dp))
+
+/** Comando para darle a Ruta, una sola vez desde la compu, el permiso de prender y apagar su Accesibilidad. */
+const val COMANDO_PERMISO = "adb shell pm grant ar.mateo.ruta android.permission.WRITE_SECURE_SETTINGS"
+
+/**
+ * «Que el banco no la vea»: con el permiso, la Accesibilidad de Ruta solo está prendida durante el viaje.
+ * Sin el permiso se ve cómo darlo (pasos y comando para copiar).
+ */
+@Composable
+fun AccesibilidadSola(p: Paleta, ok: Boolean) {
+    val c = LocalContext.current
+    var ver by rememberSaveable { mutableStateOf(false) }
+    Permiso(p, "Que el banco no la vea",
+        if (ok) "Listo: fuera del viaje la Accesibilidad queda apagada" else "Se da una sola vez desde una compu. Tocá para ver cómo", ok) { ver = !ver }
+    AnimatedVisibility(!ok && ver) {
+        Tarjeta(p, Modifier.fillMaxWidth()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Algunas apps del banco no dejan entrar si hay una Accesibilidad prendida. Con este permiso, Ruta la prende al empezar el viaje y la apaga al terminar.",
+                    color = p.suave, fontSize = 13.sp, lineHeight = 18.sp)
+                listOf(
+                    "1. En el celu: Ajustes › Acerca del teléfono › Información de software › tocá 7 veces «Número de compilación».",
+                    "2. Ajustes › Opciones de desarrollador › prendé «Depuración USB». Si tenés el Bloqueador automático, apagalo un momento (Ajustes › Seguridad y privacidad › Bloqueador automático).",
+                    "3. Conectá el celu a la compu con el cable y aceptá «Permitir depuración USB».",
+                    "4. En la compu, con las herramientas de Android (platform-tools), escribí el comando de abajo.",
+                    "5. Volvé acá: este cartel queda en verde. Después podés apagar las Opciones de desarrollador y volver a prender el Bloqueador.",
+                ).forEach { Text(it, color = p.texto, fontSize = 14.sp, lineHeight = 19.sp) }
+                Text(COMANDO_PERMISO, color = p.acento, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold)
+                Boton("Copiar comando", p.boton, p.texto, Modifier.fillMaxWidth().height(48.dp)) {
+                    c.getSystemService(android.content.ClipboardManager::class.java)
+                        ?.setPrimaryClip(android.content.ClipData.newPlainText("Comando", COMANDO_PERMISO))
+                    mostrarAviso(c, "Comando copiado")
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun Permiso(p: Paleta, t: String, sub: String, ok: Boolean, accion: () -> Unit) {

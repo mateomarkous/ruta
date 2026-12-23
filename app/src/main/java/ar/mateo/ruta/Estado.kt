@@ -151,7 +151,49 @@ object Ruta {
     /** Accesibilidad de Ruta prendida (para dejar Waze al 75% solo). */
     fun tieneAccesibilidad(c: Context): Boolean {
         val s = Settings.Secure.getString(c.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
-        return s.split(":").any { it.startsWith(c.packageName + "/") && it.endsWith("Divisor") }
+        return s.split(":").any { esDivisor(c, it) }
+    }
+    private fun esDivisor(c: Context, s: String) = s.startsWith(c.packageName + "/") && s.endsWith("Divisor")
+
+    /**
+     * Ruta puede prender y apagar sola su Accesibilidad (V3.5). Es un permiso que se da una sola vez desde una compu:
+     * adb shell pm grant ar.mateo.ruta android.permission.WRITE_SECURE_SETTINGS
+     * Así la Accesibilidad está prendida solo durante el viaje y las apps del banco no la ven el resto del día.
+     */
+    fun puedeAccesibilidad(c: Context) = tienePerm(c, "android.permission.WRITE_SECURE_SETTINGS")
+
+    /** Al empezar el viaje: prende la Accesibilidad de Ruta (si hace falta y si hay permiso), sin tocar otros servicios que haya. */
+    fun prenderDivisor(c: Context) {
+        if (!dividida(c) || !auto75(c) || !puedeAccesibilidad(c) || tieneAccesibilidad(c)) return
+        runCatching {
+            val cr = c.contentResolver
+            val otros = (Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: "")
+                .split(":").filter { it.isNotBlank() && !esDivisor(c, it) }
+            val todos = otros + ComponentName(c, Divisor::class.java).flattenToString()
+            Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, todos.joinToString(":"))
+            Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+        }
+    }
+
+    /**
+     * Al terminar el viaje: apaga la Accesibilidad de Ruta (deja prendidos los otros servicios que haya).
+     * Sin el permiso no la toca: queda como antes (prendida), para no perder Waze al 75% en el próximo viaje.
+     */
+    fun apagarDivisor(c: Context) {
+        if (!puedeAccesibilidad(c) || !tieneAccesibilidad(c)) return
+        runCatching {
+            val cr = c.contentResolver
+            val otros = (Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: "")
+                .split(":").filter { it.isNotBlank() && !esDivisor(c, it) }
+            Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, otros.joinToString(":"))
+            if (otros.isEmpty()) Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+        }
+    }
+
+    /** Empieza el viaje (si no estaba en curso): marca el viaje y prende la Accesibilidad para Waze al 75%. */
+    fun empezar(c: Context) {
+        if (!manejando.value) prenderDivisor(c)
+        manejando.value = true
     }
 
     fun instalada(c: Context, p: String) = c.packageManager.getLaunchIntentForPackage(p) != null
@@ -176,7 +218,7 @@ object Ruta {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         // Si ya estamos en pantalla dividida, Waze ya está al lado: solo se lo trae. Si no, se arma la pantalla dividida.
         if (dividida(c) && !enDividida.value) { i.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT); acomodado = false }
-        manejando.value = true
+        empezar(c)
         mapaAbierto = true
         runCatching { c.startActivity(i) }
         if (dividida(c)) ajustar.value = android.os.SystemClock.elapsedRealtime()
@@ -250,8 +292,8 @@ object Ruta {
         runCatching { c.getSystemService(TelecomManager::class.java).endCall() }
     }
 
-    /** Termina el viaje: saca la barra flotante y el lector de notificaciones se desconecta (no gasta batería). */
-    fun terminar(c: Context) { guardarAuto(c); manejando.value = false; acomodado = false; mensajes.value = emptyList(); nuevo.value = null; mapaAbierto = false; llegada.value = null }
+    /** Termina el viaje: saca la barra flotante, apaga la Accesibilidad (si hay permiso) y el lector de notificaciones se desconecta (no gasta batería). */
+    fun terminar(c: Context) { guardarAuto(c); apagarDivisor(c); manejando.value = false; acomodado = false; mensajes.value = emptyList(); nuevo.value = null; mapaAbierto = false; llegada.value = null }
 
     /** Responde un mensaje desde su notificación (como Android Auto). */
     fun responder(c: Context, m: Mensaje, texto: String): Boolean {

@@ -17,7 +17,7 @@ class AutoBt : BroadcastReceiver() {
         if (d?.address != mac) return
         when (i.action) {
             BluetoothDevice.ACTION_ACL_CONNECTED -> {
-                Ruta.manejando.value = true
+                Ruta.empezar(c)
                 runCatching {
                     c.startActivity(Intent(c, MainActivity::class.java)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)

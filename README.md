@@ -6,4 +6,12 @@ Desde V3.2: órdenes por voz (micrófono), botón Audio que abre el chat de What
 
 V3.3: Waze se acomoda al 75% también cuando Ruta se abre sola en el auto (si el celu está bloqueado, Ruta pide desbloquearlo, abre Waze al lado y espera a que esté listo).
 
+V3.4: vista horizontal al girar el celu.
+
+V3.5: la Accesibilidad «Ruta: Waze al 75%» se prende sola al empezar el viaje y se apaga al terminar, así las apps del banco no la ven. Necesita un permiso que se da una sola vez desde una compu:
+
+    adb shell pm grant ar.mateo.ruta android.permission.WRITE_SECURE_SETTINGS
+
+Sin ese permiso, Ruta funciona como antes.
+
 Descargar el APK: https://github.com/mateomarkous/ruta/releases/latest/download/Ruta.apk
