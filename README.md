@@ -14,4 +14,6 @@ V3.5: la Accesibilidad «Ruta: Waze al 75%» se prende sola al empezar el viaje 
 
 Sin ese permiso, Ruta funciona como antes.
 
+V3.6: sin compu. Al terminar el viaje la Accesibilidad se apaga sola; al arrancar, Ruta muestra un botón «Prender» que lleva directo al interruptor y vuelve sola a Ruta para dejar Waze al 75%.
+
 Descargar el APK: https://github.com/mateomarkous/ruta/releases/latest/download/Ruta.apk
