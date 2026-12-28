@@ -177,10 +177,12 @@ object Ruta {
 
     /**
      * Al terminar el viaje: apaga la Accesibilidad de Ruta (deja prendidos los otros servicios que haya).
-     * Sin el permiso no la toca: queda como antes (prendida), para no perder Waze al 75% en el próximo viaje.
+     * V3.6: sin el permiso de la compu, el propio servicio se apaga (disableSelf), y al empezar el próximo viaje
+     * Ruta ofrece prenderla con un botón (ver [faltaAcc]).
      */
     fun apagarDivisor(c: Context) {
-        if (!puedeAccesibilidad(c) || !tieneAccesibilidad(c)) return
+        if (!tieneAccesibilidad(c)) return
+        if (!puedeAccesibilidad(c)) { runCatching { Divisor.activo?.disableSelf() }; return }
         runCatching {
             val cr = c.contentResolver
             val otros = (Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: "")
@@ -192,8 +194,25 @@ object Ruta {
 
     /** Empieza el viaje (si no estaba en curso): marca el viaje y prende la Accesibilidad para Waze al 75%. */
     fun empezar(c: Context) {
-        if (!manejando.value) prenderDivisor(c)
+        if (!manejando.value) { prenderDivisor(c); sinAcc.value = false }
         manejando.value = true
+    }
+
+    /** Hace falta prender la Accesibilidad a mano para dejar Waze al tamaño elegido (V3.6: está apagada fuera del viaje). */
+    fun faltaAcc(c: Context) = dividida(c) && auto75(c) && !tieneAccesibilidad(c) && !puedeAccesibilidad(c)
+    /** En este viaje Mateo tocó «Ahora no»: Waze se abre igual, sin acomodar la línea. */
+    val sinAcc = MutableStateFlow(false)
+    /** Mateo tocó «Prender»: cuando la Accesibilidad se conecta, Ruta vuelve sola a la pantalla. */
+    @Volatile var volverAlPrender = false
+
+    /** Lleva directo al interruptor de «Ruta: Waze al 75%» (o a la lista de Accesibilidad si el celu no deja). */
+    fun abrirInterruptor(c: Context) {
+        volverAlPrender = true
+        val detalle = Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
+            .putExtra(Intent.EXTRA_COMPONENT_NAME, ComponentName(c, Divisor::class.java).flattenToString())
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { c.startActivity(detalle) }.isFailure)
+            runCatching { c.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     }
 
     fun instalada(c: Context, p: String) = c.packageManager.getLaunchIntentForPackage(p) != null
@@ -293,7 +312,7 @@ object Ruta {
     }
 
     /** Termina el viaje: saca la barra flotante, apaga la Accesibilidad (si hay permiso) y el lector de notificaciones se desconecta (no gasta batería). */
-    fun terminar(c: Context) { guardarAuto(c); apagarDivisor(c); manejando.value = false; acomodado = false; mensajes.value = emptyList(); nuevo.value = null; mapaAbierto = false; llegada.value = null }
+    fun terminar(c: Context) { guardarAuto(c); apagarDivisor(c); volverAlPrender = false; sinAcc.value = false; manejando.value = false; acomodado = false; mensajes.value = emptyList(); nuevo.value = null; mapaAbierto = false; llegada.value = null }
 
     /** Responde un mensaje desde su notificación (como Android Auto). */
     fun responder(c: Context, m: Mensaje, texto: String): Boolean {

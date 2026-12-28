@@ -30,6 +30,11 @@ import kotlin.math.abs
  */
 class Divisor : AccessibilityService() {
 
+    companion object {
+        /** El servicio conectado ahora (para que Ruta lo apague al terminar el viaje con disableSelf). */
+        @Volatile var activo: Divisor? = null
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private var scope: CoroutineScope? = null
     private var ultimoPedido = 0L
@@ -37,6 +42,12 @@ class Divisor : AccessibilityService() {
     override fun onServiceConnected() {
         // No necesita escuchar nada de lo que pasa en pantalla: así no despierta la app ni gasta batería.
         runCatching { serviceInfo = serviceInfo.apply { eventTypes = 0 } }
+        activo = this
+        // Mateo la acaba de prender con el botón de Ruta: vuelve solo a Ruta, que abre Waze y lo deja al 75%
+        if (Ruta.volverAlPrender && Ruta.manejando.value) {
+            Ruta.volverAlPrender = false
+            main.postDelayed({ runCatching { Ruta.volver(this) } }, 400)
+        }
         val s = CoroutineScope(SupervisorJob() + Dispatchers.Main); scope = s
         s.launch {
             Ruta.ajustar.collect { t ->
@@ -55,7 +66,8 @@ class Divisor : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
-    override fun onDestroy() { scope?.cancel(); scope = null; main.removeCallbacksAndMessages(null); super.onDestroy() }
+    override fun onUnbind(intent: android.content.Intent?): Boolean { if (activo === this) activo = null; return super.onUnbind(intent) }
+    override fun onDestroy() { if (activo === this) activo = null; scope?.cancel(); scope = null; main.removeCallbacksAndMessages(null); super.onDestroy() }
 
     private var ultimaVez = 0L
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()

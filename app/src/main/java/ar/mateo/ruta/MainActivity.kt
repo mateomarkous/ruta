@@ -165,9 +165,12 @@ class MainActivity : ComponentActivity() {
      * Abre Waze solo: al empezar el viaje, y (con pantalla dividida) cada vez que Ruta vuelve a ocupar toda la pantalla,
      * por ejemplo después de ir a WhatsApp. Así no hay que volver a abrir Waze ni acomodarlo al 75%.
      */
-    private fun autoMapa() {
+    fun autoMapa() {
         val saltear = Ruta.saltearAuto; Ruta.saltearAuto = false
         if (saltear || !Ruta.wazeSolo(this) || isInMultiWindowMode) return
+        // V3.6: la Accesibilidad está apagada (así el banco no la ve). Primero se ofrece prenderla con un botón;
+        // Waze se abre cuando vuelve prendida o cuando Mateo toca «Ahora no».
+        if (Ruta.manejando.value && Ruta.faltaAcc(this) && !Ruta.sinAcc.value) return
         if (!Ruta.dividida(this) && Ruta.mapaAbierto) return
         if (SystemClock.elapsedRealtime() - Ruta.ultimoAuto < 6_000) return
         window.decorView.postDelayed({
@@ -404,7 +407,7 @@ fun NoEntendi(p: Paleta, texto: String, cerrar: () -> Unit, otraVez: () -> Unit)
 fun Inicio(p: Paleta, refresco: Int, abrirAjustes: () -> Unit) {
     val c = LocalContext.current
     val faltan = remember(refresco) { !Ruta.tieneNotif(c) || !Ruta.tieneSuperponer(c) || !Ruta.tieneLlamadas(c) ||
-        (Ruta.dividida(c) && Ruta.auto75(c) && !Ruta.tieneAccesibilidad(c) && !Ruta.puedeAccesibilidad(c)) }
+        false } // V3.6: la Accesibilidad apagada fuera del viaje es lo normal (se ofrece prenderla con PrenderAcc)
     var verMensajes by rememberSaveable { mutableStateOf(false) }
     val pedido by Ruta.abrirMensajes.collectAsState()
     LaunchedEffect(pedido) { if (pedido) { verMensajes = true; Ruta.abrirMensajes.value = false } }
@@ -441,6 +444,7 @@ fun Inicio(p: Paleta, refresco: Int, abrirAjustes: () -> Unit) {
             }
         }
         AvisoMensaje(p) { verMensajes = true }
+        PrenderAcc(p, refresco)
         AnimatedVisibility(verMensajes, enter = slideInVertically(tween(280)) { it / 8 } + fadeIn(tween(220)),
             exit = slideOutVertically(tween(200)) { it / 8 } + fadeOut(tween(180))) {
             Mensajes(p, cerrarMensajes) { verMensajes = false }
@@ -1109,11 +1113,10 @@ fun Ajustes(p: Paleta, refresco: Int, modo: String, setModo: (String) -> Unit, c
             val sola = Ruta.puedeAccesibilidad(c)
             Permiso(p, "Waze al ${porc}% solo (Accesibilidad)",
                 if (sola) "Ruta la prende sola al empezar el viaje y la apaga al terminar"
-                else "En Accesibilidad › Apps instaladas › «Ruta: Waze al 75%» › prender",
+                else "Se apaga sola al terminar el viaje (así el banco no la ve). Al arrancar, Ruta te ofrece prenderla con un botón",
                 sola || Ruta.tieneAccesibilidad(c)) {
-                Ruta.saltearAuto = true; c.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                Ruta.saltearAuto = true; Ruta.abrirInterruptor(c)
             }
-            AccesibilidadSola(p, sola)
             Permiso(p, "Contactos", "Para «Llamá a…», los audios y Avisar que llego por voz", Ruta.tienePerm(c, Manifest.permission.READ_CONTACTS)) {
                 Ruta.saltearAuto = true; permisos.launch(arrayOf(Manifest.permission.READ_CONTACTS))
             }
@@ -1361,36 +1364,42 @@ fun Boton(texto: String, fondo: Color, color: Color, modifier: Modifier, icono: 
 @Composable
 fun Titulo(p: Paleta, t: String) = Text(t, color = p.suave, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp, modifier = Modifier.padding(top = 10.dp, start = 4.dp))
 
-/** Comando para darle a Ruta, una sola vez desde la compu, el permiso de prender y apagar su Accesibilidad. */
-const val COMANDO_PERMISO = "adb shell pm grant ar.mateo.ruta android.permission.WRITE_SECURE_SETTINGS"
-
 /**
- * «Que el banco no la vea»: con el permiso, la Accesibilidad de Ruta solo está prendida durante el viaje.
- * Sin el permiso se ve cómo darlo (pasos y comando para copiar).
+ * V3.6 «Prender con un botón»: al empezar el viaje, si la Accesibilidad está apagada (Ruta la apaga al terminar
+ * para que las apps del banco no la vean), se ofrece prenderla. «Prender» lleva directo al interruptor y,
+ * al prenderlo, Ruta vuelve sola y abre Waze al 75%. «Ahora no» abre Waze igual, sin acomodar la línea.
  */
 @Composable
-fun AccesibilidadSola(p: Paleta, ok: Boolean) {
+fun PrenderAcc(p: Paleta, refresco: Int) {
     val c = LocalContext.current
-    var ver by rememberSaveable { mutableStateOf(false) }
-    Permiso(p, "Que el banco no la vea",
-        if (ok) "Listo: fuera del viaje la Accesibilidad queda apagada" else "Se da una sola vez desde una compu. Tocá para ver cómo", ok) { ver = !ver }
-    AnimatedVisibility(!ok && ver) {
-        Tarjeta(p, Modifier.fillMaxWidth()) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Algunas apps del banco no dejan entrar si hay una Accesibilidad prendida. Con este permiso, Ruta la prende al empezar el viaje y la apaga al terminar.",
-                    color = p.suave, fontSize = 13.sp, lineHeight = 18.sp)
-                listOf(
-                    "1. En el celu: Ajustes › Acerca del teléfono › Información de software › tocá 7 veces «Número de compilación».",
-                    "2. Ajustes › Opciones de desarrollador › prendé «Depuración USB». Si tenés el Bloqueador automático, apagalo un momento (Ajustes › Seguridad y privacidad › Bloqueador automático).",
-                    "3. Conectá el celu a la compu con el cable y aceptá «Permitir depuración USB».",
-                    "4. En la compu, con las herramientas de Android (platform-tools), escribí el comando de abajo.",
-                    "5. Volvé acá: este cartel queda en verde. Después podés apagar las Opciones de desarrollador y volver a prender el Bloqueador.",
-                ).forEach { Text(it, color = p.texto, fontSize = 14.sp, lineHeight = 19.sp) }
-                Text(COMANDO_PERMISO, color = p.acento, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold)
-                Boton("Copiar comando", p.boton, p.texto, Modifier.fillMaxWidth().height(48.dp)) {
-                    c.getSystemService(android.content.ClipboardManager::class.java)
-                        ?.setPrimaryClip(android.content.ClipData.newPlainText("Comando", COMANDO_PERMISO))
-                    mostrarAviso(c, "Comando copiado")
+    val manejando by Ruta.manejando.collectAsState()
+    val sinAcc by Ruta.sinAcc.collectAsState()
+    val falta = remember(refresco, manejando, sinAcc) { manejando && !sinAcc && Ruta.faltaAcc(c) }
+    AnimatedVisibility(falta, enter = fadeIn(tween(220)) + slideInVertically(tween(280)) { it / 6 },
+        exit = fadeOut(tween(180))) {
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f)).clickable(remember { MutableInteractionSource() }, null) {}, contentAlignment = Alignment.Center) {
+            Column(Modifier.padding(20.dp).widthIn(max = 520.dp).fillMaxWidth().shadow(20.dp, R24).clip(R24).background(p.tarjeta)
+                .border(1.dp, p.borde, R24).verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Cuadradito(R.drawable.ic_split, p.acento)
+                    Spacer(Modifier.width(12.dp))
+                    Text("¿Dejo Waze al ${Ruta.porcentaje(c)}%?", color = p.texto, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                }
+                Text("Tocá Prender, prendé «Ruta: Waze al 75%» y aceptá. Ruta vuelve sola y acomoda Waze. Al terminar el viaje se apaga sola, así el banco no la ve.",
+                    color = p.suave, fontSize = 14.sp, lineHeight = 19.sp)
+                Boton("Prender", p.acento, Color.White, Modifier.fillMaxWidth().height(56.dp), icono = R.drawable.ic_check) {
+                    val act = c as? android.app.Activity
+                    val km = c.getSystemService(android.app.KeyguardManager::class.java)
+                    if (act != null && km != null && km.isKeyguardLocked) runCatching {
+                        km.requestDismissKeyguard(act, object : android.app.KeyguardManager.KeyguardDismissCallback() {
+                            override fun onDismissSucceeded() { Ruta.abrirInterruptor(c) }
+                        })
+                    }.onFailure { Ruta.abrirInterruptor(c) } else Ruta.abrirInterruptor(c)
+                }
+                Boton("Ahora no", p.boton, p.texto, Modifier.fillMaxWidth().height(52.dp)) {
+                    Ruta.sinAcc.value = true
+                    // Abre Waze como siempre (si el celu está bloqueado, primero pide desbloquearlo)
+                    (c as? MainActivity)?.autoMapa()
                 }
             }
         }
